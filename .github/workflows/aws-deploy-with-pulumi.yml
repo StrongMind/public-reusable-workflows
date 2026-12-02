@@ -27,7 +27,7 @@ on:
         type: string
         default: "pulumi-state-sm"
       aws-role-arn:
-        description: "IAM role assumed via GitHub OIDC to run Pulumi against pulumi-state-sm"
+        description: "IAM role assumed via GitHub OIDC to run Pulumi. For pulumi-state-sm-tesla, set this to the deploy role in that bucket's account; the default only works for pulumi-state-sm"
         required: false
         type: string
         default: "arn:aws:iam::221871915463:role/gha-pulumi-deploy"
@@ -75,6 +75,12 @@ jobs:
     environment: ${{ inputs.environment-name }}
 
     steps:
+    - name: Require a role for pulumi-state-sm-tesla
+      if: inputs.pulumi-bucket == 'pulumi-state-sm-tesla' && (inputs.aws-role-arn == '' || endsWith(inputs.aws-role-arn, ':role/gha-pulumi-deploy'))
+      run: |
+        echo "::error::The pulumi-state-sm-tesla bucket needs aws-role-arn set to the deploy role for that bucket's account."
+        exit 1
+
     - name: Checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -89,8 +95,7 @@ jobs:
       if: inputs.pulumi-bucket == 'pulumi-state-sm-tesla'
       uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
       with:
-        aws-access-key-id: ${{ secrets.CANVAS_AWS_ACCESS_KEY_ID }}
-        aws-secret-access-key: ${{ secrets.CANVAS_AWS_SECRET_ACCESS_KEY }}
+        role-to-assume: ${{ inputs.aws-role-arn }}
         aws-region: ${{ env.AWS_REGION }}
 
     - name: Login to Amazon ECR
