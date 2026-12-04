@@ -81,7 +81,7 @@ jobs:
       - run: pip3 install -r ${{inputs.working_directory}}/requirements.txt
 
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: ${{inputs.role_to_assume}}
           aws-region: ${{inputs.aws_region}}
