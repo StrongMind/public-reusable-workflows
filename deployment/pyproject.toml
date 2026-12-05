@@ -32,3 +32,11 @@ dependencies = [
 [tool.hatch.version]
 path = "__version__.py"
 
+
+# make test runs a bare pytest from deployment/src, which loads this file, so the
+# test settings must live here; a pytest.ini under tests/ is only read when pytest
+# is pointed into tests/.
+[tool.pytest.ini_options]
+# A hung test fails after 30 s instead of holding the CI runner.
+timeout = 30
+timeout_method = "signal"
