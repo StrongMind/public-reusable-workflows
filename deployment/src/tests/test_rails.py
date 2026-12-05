@@ -389,6 +389,23 @@ def describe_a_pulumi_rails_component():
             return sut.db_password.special.apply(check_special)
 
         @pulumi.runtime.test
+        def it_has_no_password_keepers_by_default(sut):
+            def check_keepers(keepers):
+                assert not keepers
+
+            return sut.db_password.keepers.apply(check_keepers)
+
+        def describe_when_given_db_password_keepers():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['db_password_keepers'] = {'rotation': '2026-12'}
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_sets_the_keepers_on_the_password(sut):
+                return assert_output_equals(sut.db_password.keepers, {'rotation': '2026-12'})
+
+        @pulumi.runtime.test
         def it_creates_a_aurora_postgres_cluster(sut):
             def check_rds_cluster_engine(args):
                 cluster_engine, engine_mode, engine_version = args

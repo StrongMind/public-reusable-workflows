@@ -58,6 +58,9 @@ class RailsComponent(pulumi.ComponentResource):
         :key kms_key_id: The KMS key ID to use for the RDS cluster. Defaults to None.
         :key db_name: The name of the database. Defaults to app.
         :key db_username: The username for connecting to the app database. Defaults to project name and environment.
+        :key db_password_keepers: Optional dictionary passed as the keepers of the database master password. Defaults to None.
+                                  Changing any value generates a new password, which updates the cluster's master password
+                                  and the containers' DB_PASSWORD in the same deploy.
         :key autoscale: Whether to autoscale the web container. Defaults to True.
         :key worker_autoscale: Whether to autoscale the worker container. Defaults to True.
         :key db_engine_version: The version of the database engine. Defaults to 15.4.
@@ -427,7 +430,8 @@ class RailsComponent(pulumi.ComponentResource):
         self.db_username = self.kwargs.get("db_username", self.namespace.replace('-', '_'))
         self.db_password = random.RandomPassword(qualify_component_name("password", self.kwargs),
                                                                  length=30,
-                                                                 special=False,)
+                                                                 special=False,
+                                                                 keepers=self.kwargs.get('db_password_keepers'),)
         self.db_name = self.kwargs.get("db_name", "app")
 
         self.hashed_password = self.db_password.result.apply(self.salt_and_hash_password)
