@@ -408,6 +408,15 @@ def describe_a_pulumi_rails_component():
             def it_lets_the_cluster_take_the_new_master_password(sut):
                 assert 'masterPassword' not in sut.rds_cluster_ignore_changes()
 
+        def describe_when_given_empty_db_password_keepers():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['db_password_keepers'] = {}
+                return component_kwargs
+
+            def it_still_lets_the_cluster_take_the_new_master_password(sut):
+                assert 'masterPassword' not in sut.rds_cluster_ignore_changes()
+
         def it_ignores_master_password_changes_on_the_cluster_by_default(sut):
             assert 'masterPassword' in sut.rds_cluster_ignore_changes()
 

@@ -61,7 +61,9 @@ class RailsComponent(pulumi.ComponentResource):
         :key db_password_keepers: Optional dictionary passed as the keepers of the database master password. Defaults to None.
                                   Changing any value generates a new password, which updates the cluster's master password
                                   and the containers' DB_PASSWORD in the same deploy. Without it, the cluster ignores
-                                  master password changes.
+                                  master password changes. Once set, never remove it: change a value to rotate.
+                                  Removing it regenerates the password while the cluster goes back to ignoring it.
+                                  Incident stopgap until the cluster uses an RDS-managed master password (ADR-0082 decision 7).
         :key autoscale: Whether to autoscale the web container. Defaults to True.
         :key worker_autoscale: Whether to autoscale the worker container. Defaults to True.
         :key db_engine_version: The version of the database engine. Defaults to 15.4.
@@ -434,7 +436,7 @@ class RailsComponent(pulumi.ComponentResource):
                    'masterUsername', #*
                    'storageEncrypted']
         # Opting into db_password_keepers lets Pulumi set the new master password on the cluster.
-        if not self.kwargs.get('db_password_keepers'):
+        if self.kwargs.get('db_password_keepers') is None:
             ignored.insert(0, 'masterPassword')
         return ignored
 
