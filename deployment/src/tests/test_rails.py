@@ -16,6 +16,8 @@ from strongmind_deployment.storage import StorageComponent
 from tests.shared import assert_outputs_equal, assert_output_equals
 from tests.mocks import get_pulumi_mocks
 
+CLUSTER_IGNORED_CHANGES = ['snapshotIdentifier', 'clusterIdentifier', 'engineVersion', 'masterUsername', 'storageEncrypted']
+
 
 def a_pulumi_rails_app():
     @pytest.fixture
@@ -391,7 +393,7 @@ def describe_a_pulumi_rails_component():
         @pulumi.runtime.test
         def it_has_no_password_keepers_by_default(sut):
             def check_keepers(keepers):
-                assert not keepers
+                assert keepers is None
 
             return sut.db_password.keepers.apply(check_keepers)
 
@@ -405,8 +407,8 @@ def describe_a_pulumi_rails_component():
             def it_sets_the_keepers_on_the_password(sut):
                 return assert_output_equals(sut.db_password.keepers, {'rotation': '2026-12'})
 
-            def it_lets_the_cluster_take_the_new_master_password(sut):
-                assert 'masterPassword' not in sut.rds_cluster_ignore_changes()
+            def it_only_stops_ignoring_master_password(sut):
+                assert sut.rds_cluster_ignore_changes() == CLUSTER_IGNORED_CHANGES
 
         def describe_when_given_empty_db_password_keepers():
             @pytest.fixture
@@ -414,11 +416,11 @@ def describe_a_pulumi_rails_component():
                 component_kwargs['db_password_keepers'] = {}
                 return component_kwargs
 
-            def it_still_lets_the_cluster_take_the_new_master_password(sut):
-                assert 'masterPassword' not in sut.rds_cluster_ignore_changes()
+            def it_still_only_stops_ignoring_master_password(sut):
+                assert sut.rds_cluster_ignore_changes() == CLUSTER_IGNORED_CHANGES
 
-        def it_ignores_master_password_changes_on_the_cluster_by_default(sut):
-            assert 'masterPassword' in sut.rds_cluster_ignore_changes()
+        def it_ignores_the_same_cluster_changes_as_before_by_default(sut):
+            assert sut.rds_cluster_ignore_changes() == ['masterPassword', *CLUSTER_IGNORED_CHANGES]
 
         @pulumi.runtime.test
         def it_creates_a_aurora_postgres_cluster(sut):

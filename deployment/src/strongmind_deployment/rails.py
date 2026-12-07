@@ -60,8 +60,10 @@ class RailsComponent(pulumi.ComponentResource):
         :key db_username: The username for connecting to the app database. Defaults to project name and environment.
         :key db_password_keepers: Optional dictionary passed as the keepers of the database master password. Defaults to None.
                                   Changing any value generates a new password, which updates the cluster's master password
-                                  and the containers' DB_PASSWORD in the same deploy. Without it, the cluster ignores
-                                  master password changes. Once set, never remove it: change a value to rotate.
+                                  and the containers' DB_PASSWORD. The cluster changes first, so running containers can't open
+                                  new connections until web and worker finish rolling out. If the migration step fails, they stay
+                                  on the old password until the next successful deploy, so rotate in a quiet window on a deploy
+                                  with no pending migrations. Without it, the cluster ignores master password changes. Once set, never remove it: change a value to rotate.
                                   Removing it regenerates the password while the cluster goes back to ignoring it.
                                   Incident stopgap until the cluster uses an RDS-managed master password (ADR-0082 decision 7).
         :key autoscale: Whether to autoscale the web container. Defaults to True.
