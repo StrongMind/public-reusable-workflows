@@ -405,6 +405,12 @@ def describe_a_pulumi_rails_component():
             def it_sets_the_keepers_on_the_password(sut):
                 return assert_output_equals(sut.db_password.keepers, {'rotation': '2026-12'})
 
+            def it_lets_the_cluster_take_the_new_master_password(sut):
+                assert 'masterPassword' not in sut.rds_cluster_ignore_changes()
+
+        def it_ignores_master_password_changes_on_the_cluster_by_default(sut):
+            assert 'masterPassword' in sut.rds_cluster_ignore_changes()
+
         @pulumi.runtime.test
         def it_creates_a_aurora_postgres_cluster(sut):
             def check_rds_cluster_engine(args):
