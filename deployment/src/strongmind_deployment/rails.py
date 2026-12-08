@@ -61,6 +61,8 @@ class RailsComponent(pulumi.ComponentResource):
         :key db_password_from_secret: Whether the containers read DB_PASSWORD and DB_PASS from a Secrets Manager
                                       secret instead of plaintext task definition environment. Defaults to False.
                                       valueFrom pins the secret version, so a new password deploys new tasks.
+                                      Earlier task definition revisions keep the plaintext password; rotate it
+                                      after opting in on an existing stack.
         :key storage: Whether to create an S3 bucket for the Rails application. Defaults to False.
         :key storage_private: Sets the bucket to public when false. Defaults to True.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
@@ -437,6 +439,7 @@ class RailsComponent(pulumi.ComponentResource):
         self.db_password_secret = aws.secretsmanager.Secret(
             qualify_component_name('db_password_secret', self.kwargs),
             name=f"{self.namespace}-db-password",
+            recovery_window_in_days=0,
             tags=self.rds_tags,
             opts=pulumi.ResourceOptions(parent=self)
         )

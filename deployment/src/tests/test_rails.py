@@ -411,6 +411,8 @@ def describe_a_pulumi_rails_component():
                     value_from = f"{secret_arn}:::{version_id}"
                     for secrets in containers_secrets:
                         assert [s['name'] for s in secrets] == [app_secret_key, 'DB_PASSWORD', 'DB_PASS']
+                        assert secrets[0] == {"name": app_secret_key,
+                                              "valueFrom": f"arn:aws:secretsmanager:us-west-2:123456789013:secret/my-secrets:{app_secret_key}::"}
                         assert secrets[1:] == [{"name": "DB_PASSWORD", "valueFrom": value_from},
                                                {"name": "DB_PASS", "valueFrom": value_from}]
 

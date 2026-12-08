@@ -59,7 +59,7 @@ class SecretsComponent(pulumi.ComponentResource):
 
     def get_secrets_output(self):
         # Output form of get_secrets: no blocking lookup, so it can be combined with other Outputs.
-        secret_value = aws.secretsmanager.get_secret_version_output(secret_id=self.sm_secret.arn)
+        secret_value = aws.secretsmanager.get_secret_version_output(secret_id=self.sm_secret_version.secret_id)
         return Output.unsecret(Output.all(secret_value.arn, secret_value.secret_string)
                                .apply(lambda args: format_secrets(*args)))
 
