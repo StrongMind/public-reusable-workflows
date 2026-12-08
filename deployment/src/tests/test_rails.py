@@ -356,6 +356,70 @@ def describe_a_pulumi_rails_component():
                     }
                 ]
 
+    def describe_db_password_from_secret():
+        def describe_by_default():
+            @pulumi.runtime.test
+            def it_does_not_create_a_db_password_secret(sut):
+                assert not hasattr(sut, 'db_password_secret')
+
+        def describe_when_opted_in():
+            @pytest.fixture
+            def app_secret_key(faker):
+                return faker.word()
+
+            @pytest.fixture
+            def secrets_string(app_secret_key, faker):
+                return json.dumps({app_secret_key: faker.word()})
+
+            @pytest.fixture
+            def pulumi_mocks(faker, master_db_password, secrets_string):
+                return get_pulumi_mocks(faker, master_db_password, secrets_string)
+
+            @pytest.fixture
+            def sidekiq_present(when):
+                from strongmind_deployment import rails
+                when(rails).sidekiq_present().thenReturn(True)
+
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['db_password_from_secret'] = True
+                return component_kwargs
+
+            @pytest.fixture
+            def sut(sidekiq_present, sut):
+                return sut
+
+            @pulumi.runtime.test
+            def it_keeps_the_password_out_of_the_ecs_environment(sut):
+                for container in (sut.migration_container, sut.web_container, sut.worker_container):
+                    assert 'DB_PASSWORD' not in container.env_vars
+                    assert 'DB_PASS' not in container.env_vars
+
+            @pulumi.runtime.test
+            def it_names_the_secret_after_the_namespace(sut, namespace):
+                return assert_output_equals(sut.db_password_secret.name, f"{namespace}-db-password")
+
+            @pulumi.runtime.test
+            def it_stores_the_cluster_password_in_the_secret(sut):
+                return assert_outputs_equal(sut.db_password_secret_version.secret_string,
+                                            sut.db_password.result)
+
+            @pulumi.runtime.test
+            def it_reads_the_password_from_the_pinned_secret_version(sut, app_secret_key):
+                def check(args):
+                    secret_arn, version_id, *containers_secrets = args
+                    value_from = f"{secret_arn}:::{version_id}"
+                    for secrets in containers_secrets:
+                        assert [s['name'] for s in secrets] == [app_secret_key, 'DB_PASSWORD', 'DB_PASS']
+                        assert secrets[1:] == [{"name": "DB_PASSWORD", "valueFrom": value_from},
+                                               {"name": "DB_PASS", "valueFrom": value_from}]
+
+                return pulumi.Output.all(sut.db_password_secret.arn,
+                                         sut.db_password_secret_version.version_id,
+                                         sut.migration_container.secrets,
+                                         sut.web_container.secrets,
+                                         sut.worker_container.secrets).apply(check)
+
     def describe_a_rds_postgres_cluster():
         @pulumi.runtime.test
         def it_has_a_password(sut):
