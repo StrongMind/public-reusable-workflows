@@ -58,6 +58,14 @@ class RailsComponent(pulumi.ComponentResource):
         :key kms_key_id: The KMS key ID to use for the RDS cluster. Defaults to None.
         :key db_name: The name of the database. Defaults to app.
         :key db_username: The username for connecting to the app database. Defaults to project name and environment.
+        :key db_password_keepers: Optional dictionary passed as the keepers of the database master password. Defaults to None.
+                                  Changing any value generates a new password, which updates the cluster's master password
+                                  and the containers' DB_PASSWORD. The cluster changes first, so running containers can't open
+                                  new connections until web and worker finish rolling out. If the migration step fails, they stay
+                                  on the old password until the next successful deploy, so rotate in a quiet window on a deploy
+                                  with no pending migrations. Without it, the cluster ignores master password changes. Once set, never remove it: change a value to rotate.
+                                  Removing it regenerates the password while the cluster goes back to ignoring it.
+                                  Incident stopgap until the cluster uses an RDS-managed master password (ADR-0082 decision 7).
         :key autoscale: Whether to autoscale the web container. Defaults to True.
         :key worker_autoscale: Whether to autoscale the worker container. Defaults to True.
         :key db_engine_version: The version of the database engine. Defaults to 15.4.
@@ -423,11 +431,23 @@ class RailsComponent(pulumi.ComponentResource):
         hashed = hashlib.md5(string_to_hash.encode('utf-8')).hexdigest()
         return f'md5{hashed}'
 
+    def rds_cluster_ignore_changes(self):
+        ignored = ['snapshotIdentifier', #* results in replace
+                   'clusterIdentifier', #*
+                   'engineVersion', ### results in an outage
+                   'masterUsername', #*
+                   'storageEncrypted']
+        # Opting into db_password_keepers lets Pulumi set the new master password on the cluster.
+        if self.kwargs.get('db_password_keepers') is None:
+            ignored.insert(0, 'masterPassword')
+        return ignored
+
     def rds(self):
         self.db_username = self.kwargs.get("db_username", self.namespace.replace('-', '_'))
         self.db_password = random.RandomPassword(qualify_component_name("password", self.kwargs),
                                                                  length=30,
-                                                                 special=False,)
+                                                                 special=False,
+                                                                 keepers=self.kwargs.get('db_password_keepers'),)
         self.db_name = self.kwargs.get("db_name", "app")
 
         self.hashed_password = self.db_password.result.apply(self.salt_and_hash_password)
@@ -461,14 +481,7 @@ class RailsComponent(pulumi.ComponentResource):
             tags=self.rds_tags,
             opts=pulumi.ResourceOptions(parent=self,  # pragma: no cover
                                         protect=True,
-                                        ignore_changes=[
-                                                        'masterPassword', ## Don't change
-                                                        'snapshotIdentifier', #* results in replace
-                                                        'clusterIdentifier', #*
-                                                        'engineVersion', ### results in an outage
-                                                        'masterUsername', #*,
-                                                        'storageEncrypted'
-                                                        ])
+                                        ignore_changes=self.rds_cluster_ignore_changes())
         )
         
         # Create the primary instance (backward compatible)

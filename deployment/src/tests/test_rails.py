@@ -16,6 +16,8 @@ from strongmind_deployment.storage import StorageComponent
 from tests.shared import assert_outputs_equal, assert_output_equals
 from tests.mocks import get_pulumi_mocks
 
+CLUSTER_IGNORED_CHANGES = ['snapshotIdentifier', 'clusterIdentifier', 'engineVersion', 'masterUsername', 'storageEncrypted']
+
 
 def a_pulumi_rails_app():
     @pytest.fixture
@@ -387,6 +389,38 @@ def describe_a_pulumi_rails_component():
                 assert special is False
 
             return sut.db_password.special.apply(check_special)
+
+        @pulumi.runtime.test
+        def it_has_no_password_keepers_by_default(sut):
+            def check_keepers(keepers):
+                assert keepers is None
+
+            return sut.db_password.keepers.apply(check_keepers)
+
+        def describe_when_given_db_password_keepers():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['db_password_keepers'] = {'rotation': '2026-12'}
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_sets_the_keepers_on_the_password(sut):
+                return assert_output_equals(sut.db_password.keepers, {'rotation': '2026-12'})
+
+            def it_only_stops_ignoring_master_password(sut):
+                assert sut.rds_cluster_ignore_changes() == CLUSTER_IGNORED_CHANGES
+
+        def describe_when_given_empty_db_password_keepers():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['db_password_keepers'] = {}
+                return component_kwargs
+
+            def it_still_only_stops_ignoring_master_password(sut):
+                assert sut.rds_cluster_ignore_changes() == CLUSTER_IGNORED_CHANGES
+
+        def it_ignores_the_same_cluster_changes_as_before_by_default(sut):
+            assert sut.rds_cluster_ignore_changes() == ['masterPassword', *CLUSTER_IGNORED_CHANGES]
 
         @pulumi.runtime.test
         def it_creates_a_aurora_postgres_cluster(sut):
