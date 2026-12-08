@@ -25,6 +25,13 @@ def sidekiq_present():  # pragma: no cover
     return os.path.exists('../Gemfile') and 'sidekiq' in open('../Gemfile').read()
 
 
+def with_db_password_secrets(args):
+    app_secrets, secret_arn, version_id = args
+    value_from = f"{secret_arn}:::{version_id}"
+    return app_secrets + [{"name": "DB_PASSWORD", "valueFrom": value_from},
+                          {"name": "DB_PASS", "valueFrom": value_from}]
+
+
 class RailsComponent(pulumi.ComponentResource):
 
     def __init__(self, name, opts=None, **kwargs):
@@ -51,6 +58,11 @@ class RailsComponent(pulumi.ComponentResource):
         :key worker_log_metric_filters: A list of log metric filters to create for the worker container. Defaults to `[]`.
         :key dynamo_tables: A list of DynamoDB tables to create. Defaults to `[]`. Each table is a DynamoComponent.
         :key md5_hash_db_password: Whether to MD5 hash the database password. Defaults to False.
+        :key db_password_from_secret: Whether the containers read DB_PASSWORD and DB_PASS from a Secrets Manager
+                                      secret instead of plaintext task definition environment. Defaults to False.
+                                      valueFrom pins the secret version, so a new password deploys new tasks.
+                                      Earlier task definition revisions keep the plaintext password; rotate it
+                                      after opting in on an existing stack.
         :key storage: Whether to create an S3 bucket for the Rails application. Defaults to False.
         :key storage_private: Sets the bucket to public when false. Defaults to True.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
@@ -308,6 +320,9 @@ class RailsComponent(pulumi.ComponentResource):
             'NAMESPACE': self.namespace
         }
 
+        if self.kwargs.get('db_password_from_secret'):
+            del additional_env_vars['DB_PASSWORD'], additional_env_vars['DB_PASS']
+
         # Add RDS Proxy endpoints if enabled
         if self.kwargs.get('enable_rds_proxy', False):
             additional_env_vars['RDS_PROXY_ENDPOINT'] = self.rds_proxy.endpoint
@@ -316,7 +331,7 @@ class RailsComponent(pulumi.ComponentResource):
 
         self.env_vars.update(additional_env_vars)
         self.kwargs['env_vars'] = self.env_vars
-        self.kwargs['secrets'] = self.secret.get_secrets()  # pragma: no cover
+        self.kwargs['secrets'] = self.container_secrets()  # pragma: no cover
         self.kwargs['container_image'] = container_image
 
         execution_entry_point = self.kwargs.get("execution_entry_point", [])
@@ -365,7 +380,7 @@ class RailsComponent(pulumi.ComponentResource):
         web_entry_point = self.kwargs.get('web_entry_point')
         web_command = self.kwargs.get('web_cmd', ["sh", "-c", "rails assets:precompile && rails server -b 0.0.0.0"])
 
-        self.kwargs['secrets'] = self.secret.get_secrets()  # pragma: no cover
+        self.kwargs['secrets'] = self.container_secrets()  # pragma: no cover
         self.kwargs['entry_point'] = web_entry_point
         self.kwargs['command'] = web_command
         self.kwargs['env_vars'].update({
@@ -402,7 +417,7 @@ class RailsComponent(pulumi.ComponentResource):
             self.kwargs['memory'] = self.kwargs.get('worker_memory')
         self.kwargs['ecs_cluster_arn'] = self.ecs_cluster.arn
         self.kwargs['need_load_balancer'] = False
-        self.kwargs['secrets'] = self.secret.get_secrets()  # pragma: no cover
+        self.kwargs['secrets'] = self.container_secrets()  # pragma: no cover
         self.kwargs['log_metric_filters'] = self.worker_log_metric_filters
         self.kwargs['desired_count'] = self.desired_worker_count
         self.kwargs['autoscale'] = False
@@ -425,6 +440,30 @@ class RailsComponent(pulumi.ComponentResource):
                                        pulumi.ResourceOptions(parent=self),
                                        **self.kwargs
                                        )
+        if self.kwargs.get('db_password_from_secret'):
+            self.setup_db_password_secret()
+
+    def setup_db_password_secret(self):
+        self.db_password_secret = aws.secretsmanager.Secret(
+            qualify_component_name('db_password_secret', self.kwargs),
+            name=f"{self.namespace}-db-password",
+            recovery_window_in_days=0,
+            tags=self.rds_tags,
+            opts=pulumi.ResourceOptions(parent=self)
+        )
+        self.db_password_secret_version = aws.secretsmanager.SecretVersion(
+            qualify_component_name('db_password_secret_version', self.kwargs),
+            secret_id=self.db_password_secret.id,
+            secret_string=self.db_password.result,
+            opts=pulumi.ResourceOptions(parent=self.db_password_secret)
+        )
+
+    def container_secrets(self):
+        if not self.kwargs.get('db_password_from_secret'):
+            return self.secret.get_secrets()
+        return Output.all(self.secret.get_secrets_output(),
+                          self.db_password_secret.arn,
+                          self.db_password_secret_version.version_id).apply(with_db_password_secrets)
 
     def salt_and_hash_password(self, pwd):
         string_to_hash = f'{pwd}{self.db_username}'

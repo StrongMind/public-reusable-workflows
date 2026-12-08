@@ -52,16 +52,18 @@ class SecretsComponent(pulumi.ComponentResource):
             return self.get_known_secrets()
 
     def get_known_secrets(self):
-        formatted_secrets = []
         secret_value = aws.secretsmanager.get_secret_version(
             secret_id=self.sm_secret.arn,
         )
-        secrets = json.loads(secret_value.secret_string)
-        for secret in secrets.keys():
-            formatted_secrets.append(
-                {
-                    "name": secret,
-                    "valueFrom": f"{secret_value.arn}:{secret}::",
-                }
-            )
-        return formatted_secrets
+        return format_secrets(secret_value.arn, secret_value.secret_string)
+
+    def get_secrets_output(self):
+        # Output form of get_secrets: no blocking lookup, so it can be combined with other Outputs.
+        secret_value = aws.secretsmanager.get_secret_version_output(secret_id=self.sm_secret_version.secret_id)
+        return Output.unsecret(Output.all(secret_value.arn, secret_value.secret_string)
+                               .apply(lambda args: format_secrets(*args)))
+
+
+def format_secrets(secret_arn, secret_string):
+    return [{"name": secret, "valueFrom": f"{secret_arn}:{secret}::"}
+            for secret in json.loads(secret_string).keys()]
