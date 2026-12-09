@@ -243,7 +243,7 @@ def describe_a_batch_component():
 
         @pulumi.runtime.test
         def it_has_correct_retention_in_days(sut):
-            return sut.logGroup.retention_in_days.apply(lambda retention_in_days: retention_in_days == 14)
+            return sut.logGroup.retention_in_days.apply(lambda retention_in_days: retention_in_days == 90)
 
     def describe_job_definition():
         @pulumi.runtime.test

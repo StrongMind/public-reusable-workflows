@@ -155,7 +155,7 @@ class ContainerComponent(pulumi.ComponentResource):
             log_name = f'{name}-log'
         self.logs = aws.cloudwatch.LogGroup(
             qualify_component_name(log_name, self.kwargs),
-            retention_in_days=14,
+            retention_in_days=90,
             name=f'/aws/ecs/{self.namespace}',
             tags=self.tags
         )
@@ -180,7 +180,7 @@ class ContainerComponent(pulumi.ComponentResource):
                     if log_group_name not in self.sidecar_log_group_map:
                         sidecar_log = aws.cloudwatch.LogGroup(
                             qualify_component_name(f'{name}-{sidecar_name}-log', self.kwargs),
-                            retention_in_days=14,
+                            retention_in_days=90,
                             name=log_group_name,
                             tags=self.tags,
                             opts=pulumi.ResourceOptions(parent=self)
