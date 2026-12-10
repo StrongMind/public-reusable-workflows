@@ -4,6 +4,7 @@ import re
 import subprocess
 from datetime import datetime, timezone, timedelta
 
+import boto3
 import pulumi
 import pulumi_aws as aws
 import pulumi_awsx as awsx
@@ -17,6 +18,26 @@ from strongmind_deployment import operations
 from strongmind_deployment.util import create_ecs_cluster, qualify_component_name
 from strongmind_deployment.worker_autoscale import WorkerAutoscaleComponent
 from strongmind_deployment.autotag import component_tags
+
+
+def find_cdn_origin_access_control_id(cloudfront_client, cdn_bucket):
+    """The id of the platform-owned S3 Origin Access Control named after cdn_bucket, or None.
+
+    strongmind-platform owns one OAC per shared CDN bucket, named exactly after the bucket.
+    None means this account has no such OAC, and the caller leaves the origin unsigned.
+    API errors are raised, not swallowed: treating an AccessDenied as "missing" would
+    detach a working OAC from the origin on the next apply.
+    """
+    marker = None
+    while True:
+        params = {"Marker": marker} if marker else {}
+        page = cloudfront_client.list_origin_access_controls(**params)["OriginAccessControlList"]
+        for item in page.get("Items") or []:
+            if item["Name"] == cdn_bucket and item["OriginAccessControlOriginType"] == "s3":
+                return item["Id"]
+        marker = page.get("NextMarker")
+        if not page.get("IsTruncated") or not marker:
+            return None
 
 
 class ContainerComponent(pulumi.ComponentResource):
@@ -41,6 +62,13 @@ class ContainerComponent(pulumi.ComponentResource):
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
         :key autoscale_threshold The amount of allowable TargetResponseTime before we scale.
         :key use_cloudfront: Whether to create a CloudFront distribution in front of the ALB. Defaults to False.
+        :key use_cdn_origin_access_control: Whether CloudFront signs its requests to the shared CDN bucket
+                                            (strongmind-cdn-stage or strongmind-cdn-prod) with the platform-owned
+                                            Origin Access Control named after that bucket. The OAC is looked up,
+                                            not created, so the deploy role needs no OAC permissions. If the
+                                            account has no such OAC, the origin stays unsigned and a warning is
+                                            logged. Defaults to False.
+        :key cloudfront_client: A boto3 CloudFront client for the OAC lookup. Defaults to boto3.client('cloudfront').
         :key scheduled_scaling: Whether to enable time-based scaling. Defaults to False.
         :key pre_scale_time: MST time to start peak hours (format: "HH:MM"). Required if scheduled_scaling is True.
         :key post_scale_time: MST time to end peak hours (format: "HH:MM"). Required if scheduled_scaling is True.
@@ -977,6 +1005,17 @@ class ContainerComponent(pulumi.ComponentResource):
         # Include all domains in CloudFront aliases
         aliases = [full_name] + additional_domains
 
+        self.cdn_origin_access_control_id = None
+        if self.kwargs.get('use_cdn_origin_access_control', False):
+            cloudfront_client = self.kwargs.get('cloudfront_client') or boto3.client('cloudfront')
+            self.cdn_origin_access_control_id = find_cdn_origin_access_control_id(cloudfront_client, cdn_bucket)
+            if self.cdn_origin_access_control_id is None:
+                pulumi.log.warn(
+                    f"use_cdn_origin_access_control is set, but this account has no Origin Access Control "
+                    f"named {cdn_bucket}. The {cdn_bucket} origin stays unsigned.",
+                    resource=self,
+                )
+
         self.cloudfront_distribution = aws.cloudfront.Distribution(
             qualify_component_name("cloudfront", self.kwargs),
             enabled=True,
@@ -994,6 +1033,7 @@ class ContainerComponent(pulumi.ComponentResource):
                 aws.cloudfront.DistributionOriginArgs(
                     domain_name=f"{cdn_bucket}.s3.us-west-2.amazonaws.com",
                     origin_id=f"{cdn_bucket}.s3.us-west-2.amazonaws.com",
+                    origin_access_control_id=self.cdn_origin_access_control_id,
                 )
             ],
             default_root_object="",

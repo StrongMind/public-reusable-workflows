@@ -698,6 +698,97 @@ def describe_container():
 
             return pulumi.Output.all(sut.cloudfront_cert_validation_records[0].ttl).apply(check_ttls)
 
+        def describe_cdn_bucket_origin_access_control():
+            def _cdn_bucket_for(stack):
+                return "strongmind-cdn-stage" if stack != "prod" else "strongmind-cdn-prod"
+
+            def _create_oac(name, origin_type="s3"):
+                return boto3.client("cloudfront").create_origin_access_control(
+                    OriginAccessControlConfig={
+                        "Name": name,
+                        "SigningProtocol": "sigv4",
+                        "SigningBehavior": "always",
+                        "OriginAccessControlOriginType": origin_type,
+                    }
+                )["OriginAccessControl"]["Id"]
+
+            def _origins_by_id(origins):
+                return {o["origin_id"]: o for o in origins}
+
+            def describe_when_not_opted_in():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    class NoCallsClient:
+                        def __getattr__(self, name):
+                            raise AssertionError(f"CloudFront {name} called without use_cdn_origin_access_control")
+
+                    component_kwargs["cloudfront_client"] = NoCallsClient()
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_leaves_every_origin_unsigned_without_looking_up_an_oac(sut):
+                    assert sut.cdn_origin_access_control_id is None
+
+                    def check(origins):
+                        assert all(not o.get("origin_access_control_id") for o in origins)
+
+                    return sut.cloudfront_distribution.origins.apply(check)
+
+            def describe_when_opted_in():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs["use_cdn_origin_access_control"] = True
+                    return component_kwargs
+
+                def describe_and_the_platform_oac_exists():
+                    @pytest.fixture
+                    def oac_id(stack):
+                        _create_oac("homeschool-stage-spa-oac")
+                        return _create_oac(_cdn_bucket_for(stack))
+
+                    @pytest.fixture
+                    def component_kwargs(component_kwargs, oac_id):
+                        return component_kwargs
+
+                    @pulumi.runtime.test
+                    def it_signs_only_the_cdn_bucket_origin_with_that_oac(sut, stack, oac_id):
+                        s3_origin = f"{_cdn_bucket_for(stack)}.s3.us-west-2.amazonaws.com"
+
+                        def check(origins):
+                            by_id = _origins_by_id(origins)
+                            assert by_id[s3_origin].get("origin_access_control_id") == oac_id
+                            others = [o for oid, o in by_id.items() if oid != s3_origin]
+                            assert others, "expected the load balancer origin too"
+                            assert all(not o.get("origin_access_control_id") for o in others)
+
+                        return sut.cloudfront_distribution.origins.apply(check)
+
+                def describe_and_only_the_other_buckets_oac_exists():
+                    @pytest.fixture
+                    def component_kwargs(component_kwargs, stack):
+                        other = "strongmind-cdn-prod" if stack != "prod" else "strongmind-cdn-stage"
+                        _create_oac(other)
+                        return component_kwargs
+
+                    @pulumi.runtime.test
+                    def it_leaves_the_cdn_bucket_origin_unsigned(sut):
+                        assert sut.cdn_origin_access_control_id is None
+
+                        def check(origins):
+                            assert all(not o.get("origin_access_control_id") for o in origins)
+
+                        return sut.cloudfront_distribution.origins.apply(check)
+
+                def describe_and_no_oac_exists():
+                    @pulumi.runtime.test
+                    def it_leaves_the_cdn_bucket_origin_unsigned(sut):
+                        assert sut.cdn_origin_access_control_id is None
+
+                        def check(origins):
+                            assert all(not o.get("origin_access_control_id") for o in origins)
+
+                        return sut.cloudfront_distribution.origins.apply(check)
+
         @pulumi.runtime.test
         def it_sets_certificate_validation_record_zone_ids(sut):
             def check_zone_ids(args):
