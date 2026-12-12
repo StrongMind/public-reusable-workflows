@@ -1,0 +1,282 @@
+import pulumi
+import pytest
+from pytest_describe import behaves_like
+
+from strongmind_deployment import edge_waf
+from tests.a_pulumi_containerized_app import a_pulumi_containerized_app
+from tests.shared import assert_outputs_equal
+
+ALLOWLIST_ARN = "arn:aws:wafv2:us-east-1:123456789012:global/ipset/allow/1"
+
+
+class FakeConfig:
+    def __init__(self, values=None):
+        self.values = values or {}
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def get_object(self, key):
+        return self.values.get(key)
+
+
+def settings(**kwargs):
+    return edge_waf.resolve_settings(kwargs, FakeConfig())
+
+
+def rules_by_name(s):
+    return {r["name"]: r for r in edge_waf.build_rules("app", s, ALLOWLIST_ARN)}
+
+
+def overrides(rule):
+    return [o["name"] for o in rule["statement"]["managed_rule_group_statement"].get("rule_action_overrides", [])]
+
+
+def describe_resolve_settings():
+    def it_is_off_by_default():
+        assert settings()["mode"] == "off"
+
+    def it_prefers_the_kwarg_over_config():
+        s = edge_waf.resolve_settings({"waf_mode": "block"}, FakeConfig({"waf_mode": "count"}))
+        assert s["mode"] == "block"
+
+    def it_falls_back_to_config():
+        s = edge_waf.resolve_settings({}, FakeConfig({"waf_mode": "count", "waf_rate_limit": "2000"}))
+        assert s["mode"] == "count"
+        assert s["rate_limit"] == 2000
+
+    @pytest.mark.parametrize("bad", [
+        {"waf_mode": "on"},
+        {"waf_attach": "apigw"},
+        {"waf_group_modes": {"linux": "block"}},
+        {"waf_group_modes": {"common": "allow"}},
+        {"waf_excluded_groups": ["anonymous_ip"]},
+        {"waf_count_rules": ["SQLi_Body"]},
+        {"waf_reblocks": {"GenericLFI_BODY": []}},
+        {"waf_reblocks": {"CrossSiteScripting_BODY": ["/"]}},
+        {"waf_reblocks": {"CrossSiteScripting_BODY": ["/api"]}},
+        {"waf_bot_control_exempt_prefixes": ["/api/", "/api/"]},
+        {"waf_body_inspection_limit": "KB_128"},
+        {"waf_attach": "alb", "waf_body_inspection_limit": "KB_64"},
+        {"waf_allowlist_cidrs": ["10.0.0.0/8"]},
+        {"waf_allowlist_cidrs": ["2001:db8::/48"]},
+    ])
+    def it_rejects_invalid_settings_at_preview(bad):
+        with pytest.raises(ValueError):
+            settings(**bad)
+
+    def it_turns_bare_ips_into_host_routes():
+        assert edge_waf.normalize_allowlist(["192.0.2.10", " ", "198.51.100.0/24"]) == ["192.0.2.10/32", "198.51.100.0/24"]
+
+
+def describe_build_rules():
+    def describe_count_mode():
+        @pytest.fixture
+        def rules():
+            return edge_waf.build_rules("app", settings(waf_mode="count"), ALLOWLIST_ARN)
+
+        def it_counts_every_rule(rules):
+            for rule in rules:
+                assert rule.get("override_action", rule.get("action")) == {"count": {}}
+
+        def it_orders_the_baseline(rules):
+            assert [r["name"] for r in rules] == [
+                "AWSManagedRulesAmazonIpReputationList",
+                "rate-per-ip",
+                "AWSManagedRulesKnownBadInputsRuleSet",
+                "AWSManagedRulesCommonRuleSet",
+                "AWSManagedRulesSQLiRuleSet",
+                "AWSManagedRulesBotControlRuleSet",
+                "xss-body-reblock",
+            ]
+            assert [r["priority"] for r in rules] == list(range(len(rules)))
+
+    def describe_block_mode():
+        @pytest.fixture
+        def rules():
+            return rules_by_name(settings(waf_mode="block"))
+
+        def it_enforces_the_managed_groups(rules):
+            for name in ("AWSManagedRulesAmazonIpReputationList", "AWSManagedRulesKnownBadInputsRuleSet",
+                         "AWSManagedRulesCommonRuleSet", "AWSManagedRulesSQLiRuleSet",
+                         "AWSManagedRulesBotControlRuleSet"):
+                assert rules[name]["override_action"] == {"none": {}}
+
+        def it_keeps_the_rate_rule_counting(rules):
+            assert rules["rate-per-ip"]["action"] == {"count": {}}
+
+        def it_keeps_the_permanent_common_counts(rules):
+            assert overrides(rules["AWSManagedRulesCommonRuleSet"]) == [
+                "SizeRestrictions_BODY", "NoUserAgent_HEADER", "CrossSiteScripting_BODY"]
+
+        def it_keeps_non_browser_bot_rules_counting(rules):
+            assert set(overrides(rules["AWSManagedRulesBotControlRuleSet"])) >= {
+                "CategoryHttpLibrary", "SignalNonBrowserUserAgent", "SignalKnownBotDataCenter",
+                "CategoryMonitoring", "CategoryContentFetcher", "CategorySocialMedia"}
+
+        def it_reblocks_xss_bodies_by_label_everywhere(rules):
+            rule = rules["xss-body-reblock"]
+            assert rule["action"] == {"block": {}}
+            assert rule["statement"] == {"label_match_statement": {
+                "scope": "LABEL", "key": "awswaf:managed:aws:core-rule-set:CrossSiteScripting_Body"}}
+
+        def it_pins_versions(rules):
+            stmt = rules["AWSManagedRulesCommonRuleSet"]["statement"]["managed_rule_group_statement"]
+            assert stmt["version"] == "Version_1.23"
+            assert "version" not in rules["AWSManagedRulesAmazonIpReputationList"]["statement"]["managed_rule_group_statement"]
+
+    def it_moves_one_group_ahead_of_the_stack_mode():
+        rules = rules_by_name(settings(waf_mode="count", waf_group_modes={"ip_reputation": "block"}))
+        assert rules["AWSManagedRulesAmazonIpReputationList"]["override_action"] == {"none": {}}
+        assert rules["AWSManagedRulesCommonRuleSet"]["override_action"] == {"count": {}}
+
+    def it_keeps_one_group_behind_the_stack_mode():
+        rules = rules_by_name(settings(waf_mode="block", waf_group_modes={"sqli": "count"}))
+        assert rules["AWSManagedRulesSQLiRuleSet"]["override_action"] == {"count": {}}
+
+    def it_exempts_the_allowlist_from_reputation_and_rate_only():
+        rules = rules_by_name(settings(waf_mode="count"))
+        not_allowlisted = {"not_statement": {"statements": [{"ip_set_reference_statement": {"arn": ALLOWLIST_ARN}}]}}
+        assert rules["AWSManagedRulesAmazonIpReputationList"]["statement"]["managed_rule_group_statement"]["scope_down_statement"] == not_allowlisted
+        assert rules["rate-per-ip"]["statement"]["rate_based_statement"]["scope_down_statement"] == not_allowlisted
+        assert "scope_down_statement" not in rules["AWSManagedRulesCommonRuleSet"]["statement"]["managed_rule_group_statement"]
+
+    def it_uses_the_configured_rate_limit():
+        rules = rules_by_name(settings(waf_mode="count", waf_rate_limit=20000))
+        assert rules["rate-per-ip"]["statement"]["rate_based_statement"]["limit"] == 20000
+
+    def it_leaves_out_excluded_groups():
+        rules = rules_by_name(settings(waf_mode="count", waf_excluded_groups=["bot_control", "rate"]))
+        assert "AWSManagedRulesBotControlRuleSet" not in rules
+        assert "rate-per-ip" not in rules
+
+    def it_drops_a_reblock_whose_group_is_excluded():
+        rules = rules_by_name(settings(waf_mode="block", waf_excluded_groups=["common"]))
+        assert "xss-body-reblock" not in rules
+
+    def it_scopes_bot_control_away_from_exempt_paths():
+        rules = rules_by_name(settings(waf_mode="count", waf_bot_control_exempt_prefixes=["/api/", "/lti/"]))
+        scope = rules["AWSManagedRulesBotControlRuleSet"]["statement"]["managed_rule_group_statement"]["scope_down_statement"]
+        matches = scope["not_statement"]["statements"][0]["or_statement"]["statements"]
+        assert [m["byte_match_statement"]["search_string"] for m in matches] == ["/api/", "/lti/"]
+        assert [t["type"] for t in matches[0]["byte_match_statement"]["text_transformations"]] == [
+            "URL_DECODE", "URL_DECODE", "NORMALIZE_PATH"]
+
+    def it_exempts_reblock_prefixes():
+        rules = rules_by_name(settings(waf_mode="block", waf_reblocks={
+            "CrossSiteScripting_BODY": ["/api/ai_conversations/"],
+            "SQLi_QUERYARGUMENTS": ["/ims/oneroster/"],
+        }))
+        xss = rules["xss-body-reblock"]["statement"]["and_statement"]["statements"]
+        assert xss[1]["not_statement"]["statements"][0]["byte_match_statement"]["search_string"] == "/api/ai_conversations/"
+        sqli = rules["sqli-query-reblock"]
+        assert sqli["statement"]["and_statement"]["statements"][0]["label_match_statement"]["key"] == \
+            "awswaf:managed:aws:sql-database:SQLi_QueryArguments"
+        assert "SQLi_QUERYARGUMENTS" in overrides(rules["AWSManagedRulesSQLiRuleSet"])
+
+    def it_adds_extra_count_rules_to_their_own_group():
+        rules = rules_by_name(settings(waf_mode="block", waf_count_rules=["SQLi_BODY", "GenericLFI_BODY"]))
+        assert "SQLi_BODY" in overrides(rules["AWSManagedRulesSQLiRuleSet"])
+        assert "GenericLFI_BODY" in overrides(rules["AWSManagedRulesCommonRuleSet"])
+        assert "SQLi_BODY" not in overrides(rules["AWSManagedRulesCommonRuleSet"])
+
+
+def describe_association_config():
+    def it_omits_the_default_limit():
+        assert edge_waf.association_config("KB_16") is None
+
+    def it_raises_the_cloudfront_body_limit():
+        assert edge_waf.association_config("KB_64") == {
+            "request_bodies": [{"cloudfronts": [{"default_size_inspection_limit": "KB_64"}]}]}
+
+
+def describe_log_group_name():
+    def it_matches_the_shared_resource_policy_patterns():
+        assert edge_waf.log_group_name("central", "cloudfront") == "aws-waf-logs-central-edge"
+        assert edge_waf.log_group_name("di-data-pipeline-api", "alb") == "aws-waf-logs-di-data-pipeline-api-alb"
+
+
+@behaves_like(a_pulumi_containerized_app)
+def describe_container_with_waf():
+    def describe_when_off():
+        @pulumi.runtime.test
+        def it_creates_no_acl(sut):
+            assert sut.edge_waf is None
+
+    def describe_in_count_mode_on_cloudfront():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs["waf_mode"] = "count"
+            return component_kwargs
+
+        @pulumi.runtime.test
+        def it_creates_a_cloudfront_scope_acl(sut):
+            assert sut.edge_waf is not None
+            return assert_outputs_equal(sut.edge_waf.web_acl.scope, pulumi.Output.from_input("CLOUDFRONT"))
+
+        @pulumi.runtime.test
+        def it_attaches_the_acl_to_the_distribution(sut):
+            return assert_outputs_equal(sut.cloudfront_distribution.web_acl_id, sut.edge_waf.web_acl.arn)
+
+        @pulumi.runtime.test
+        def it_logs_to_a_prefixed_group(sut, app_name, stack):
+            return assert_outputs_equal(sut.edge_waf.log_group.name,
+                                        pulumi.Output.from_input(f"aws-waf-logs-{stack}-{app_name}-edge"))
+
+        @pulumi.runtime.test
+        def it_does_not_associate_with_the_alb(sut):
+            assert sut.edge_waf.association is None
+
+    def describe_attached_to_the_alb():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs["waf_mode"] = "count"
+            component_kwargs["waf_attach"] = "alb"
+            return component_kwargs
+
+        @pulumi.runtime.test
+        def it_creates_a_regional_acl(sut):
+            return assert_outputs_equal(sut.edge_waf.web_acl.scope, pulumi.Output.from_input("REGIONAL"))
+
+        @pulumi.runtime.test
+        def it_associates_the_acl_with_the_load_balancer(sut):
+            return assert_outputs_equal(sut.edge_waf.association.resource_arn, sut.load_balancer.arn)
+
+
+from tests.test_rails import a_pulumi_rails_app  # noqa: E402
+
+
+@behaves_like(a_pulumi_rails_app)
+def describe_rails_with_waf():
+    """RailsComponent passes kwargs to its web, worker and migration containers; only web owns the ACL."""
+    def describe_in_count_mode():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs["waf_mode"] = "count"
+            component_kwargs["need_worker"] = True
+            return component_kwargs
+
+        @pulumi.runtime.test
+        def it_puts_the_acl_on_the_web_container(sut):
+            assert sut.web_container.edge_waf is not None
+            return assert_outputs_equal(sut.web_container.cloudfront_distribution.web_acl_id,
+                                        sut.web_container.edge_waf.web_acl.arn)
+
+        @pulumi.runtime.test
+        def it_creates_no_acl_for_the_worker_or_migration(sut):
+            assert sut.worker_container.edge_waf is None
+            assert sut.migration_container.edge_waf is None
+
+    def describe_attached_to_the_alb():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs["waf_mode"] = "count"
+            component_kwargs["waf_attach"] = "alb"
+            component_kwargs["need_worker"] = True
+            return component_kwargs
+
+        @pulumi.runtime.test
+        def it_associates_only_the_web_load_balancer(sut):
+            assert sut.worker_container.edge_waf is None
+            return assert_outputs_equal(sut.web_container.edge_waf.association.resource_arn,
+                                        sut.web_container.load_balancer.arn)
