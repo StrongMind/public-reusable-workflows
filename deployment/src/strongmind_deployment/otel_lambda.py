@@ -14,7 +14,7 @@ DATADOG_ORG_UUID = "2b51eb30-b355-11f0-a121-4a83c4979c9b"
 
 
 def otel_lambda_layers():
-    """ADOT supplies the OpenTelemetry SDK and Lambda instrumentation; the Datadog Extension receives its OTLP."""
+    """Python functions only: ADOT supplies the Python OTel SDK and Lambda instrumentation; the Datadog Extension receives its OTLP."""
     return [ADOT_PYTHON_LAYER, DATADOG_EXTENSION_LAYER]
 
 
