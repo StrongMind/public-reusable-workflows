@@ -18,7 +18,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "pulumi",
+    "pulumi>=3.110.0",
     "pulumi-aws",
     "pulumi-awsx",
     "pulumi-random",

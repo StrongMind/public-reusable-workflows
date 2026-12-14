@@ -202,6 +202,179 @@ def describe_container():
         def it_enables_enable_execute_command(sut):
             return assert_output_equals(sut.fargate_service.enable_execute_command, True)
 
+        def describe_with_execute_command_disabled():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['enable_execute_command'] = False
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_disables_enable_execute_command(sut):
+                return assert_output_equals(sut.fargate_service.enable_execute_command, False)
+
+        def describe_ingress():
+            @pytest.fixture(autouse=True)
+            def _transforms(mock_engine_accepts_transforms):
+                pass
+
+            _awsx_open_rule = {
+                'fromPort': 0, 'toPort': 0, 'protocol': '-1',
+                'cidrBlocks': ['0.0.0.0/0'], 'ipv6CidrBlocks': ['::/0'],
+            }
+            _awsx_egress_rule = {
+                'fromPort': 0, 'toPort': 65535, 'protocol': 'tcp',
+                'cidrBlocks': ['0.0.0.0/0'], 'ipv6CidrBlocks': ['::/0'],
+            }
+
+            def _awsx_group_args(sut, type_='aws:ec2/securityGroup:SecurityGroup', name=None):
+                return pulumi.ResourceTransformArgs(
+                    custom=True,
+                    type_=type_,
+                    name=name or f"{sut.fargate_service._name}-sg",
+                    props={'vpcId': 'vpc-default', 'ingress': [_awsx_open_rule], 'egress': [_awsx_egress_rule]},
+                    opts=pulumi.ResourceOptions(),
+                )
+
+            def _transform_of(sut):
+                [transform] = sut.fargate_service_transforms
+                return transform
+
+            def _load_balancer_rule(sut, container_port):
+                return {
+                    'description': 'From the load balancer',
+                    'protocol': 'tcp',
+                    'fromPort': container_port,
+                    'toPort': container_port,
+                    'securityGroups': [sut.alb.security_group.id],
+                }
+
+            def describe_by_default():
+                @pulumi.runtime.test
+                def it_adds_no_transform(sut):
+                    assert sut.fargate_service_transforms == []
+
+            def describe_open():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['ingress'] = 'open'
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_adds_no_transform(sut):
+                    assert sut.fargate_service_transforms == []
+
+            def describe_open_and_restricted():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['ingress'] = 'open_and_restricted'
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_keeps_the_open_rule_and_adds_the_load_balancer_rule(sut, container_port):
+                    result = _transform_of(sut)(_awsx_group_args(sut))
+                    assert result.props['ingress'] == [_awsx_open_rule, _load_balancer_rule(sut, container_port)]
+
+                @pulumi.runtime.test
+                def it_leaves_the_rest_of_the_group_alone(sut):
+                    result = _transform_of(sut)(_awsx_group_args(sut))
+                    assert result.props['egress'] == [_awsx_egress_rule]
+                    assert result.props['vpcId'] == 'vpc-default'
+
+                def describe_with_no_load_balancer():
+                    @pytest.fixture
+                    def component_kwargs(component_kwargs):
+                        component_kwargs['need_load_balancer'] = False
+                        return component_kwargs
+
+                    @pulumi.runtime.test
+                    def it_keeps_only_the_open_rule(sut):
+                        result = _transform_of(sut)(_awsx_group_args(sut))
+                        assert result.props['ingress'] == [_awsx_open_rule]
+
+            def describe_restricted():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['ingress'] = 'restricted'
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_allows_only_the_load_balancer_on_the_container_port(sut, container_port):
+                    result = _transform_of(sut)(_awsx_group_args(sut))
+                    assert result.props['ingress'] == [_load_balancer_rule(sut, container_port)]
+
+                @pulumi.runtime.test
+                def it_records_that_the_awsx_group_was_rewritten(sut):
+                    def check(_):
+                        assert sut.security_group_rewritten
+
+                    return sut.fargate_service.urn.apply(check)
+
+                def describe_when_the_transform_never_reaches_the_group():
+                    @pytest.fixture
+                    def awsx_creates_its_security_group():
+                        return False
+
+                    def it_fails_instead_of_leaving_the_group_open(component_kwargs):
+                        import strongmind_deployment.container
+
+                        def build():
+                            strongmind_deployment.container.ContainerComponent("container", **component_kwargs)
+
+                        with pytest.raises(RuntimeError, match='did not reach the security group'):
+                            pulumi.runtime.test(build)()
+
+                @pulumi.runtime.test
+                def it_depends_on_the_load_balancer_group(sut):
+                    result = _transform_of(sut)(_awsx_group_args(sut))
+                    assert sut.alb.security_group in result.opts.depends_on
+
+                @pulumi.runtime.test
+                def it_leaves_the_rest_of_the_group_alone(sut):
+                    result = _transform_of(sut)(_awsx_group_args(sut))
+                    assert result.props['egress'] == [_awsx_egress_rule]
+                    assert result.props['vpcId'] == 'vpc-default'
+
+                @pulumi.runtime.test
+                def it_ignores_other_resource_types(sut):
+                    assert _transform_of(sut)(_awsx_group_args(sut, type_='aws:ecs/service:Service')) is None
+
+                @pulumi.runtime.test
+                def it_ignores_other_security_groups(sut):
+                    assert _transform_of(sut)(_awsx_group_args(sut, name='some-other-sg')) is None
+
+                def describe_with_no_load_balancer():
+                    @pytest.fixture
+                    def component_kwargs(component_kwargs):
+                        component_kwargs['need_load_balancer'] = False
+                        return component_kwargs
+
+                    @pulumi.runtime.test
+                    def it_removes_all_inbound_rules(sut):
+                        result = _transform_of(sut)(_awsx_group_args(sut))
+                        assert result.props['ingress'] == []
+
+                def describe_with_a_nat_gateway():
+                    @pytest.fixture
+                    def component_kwargs(component_kwargs):
+                        component_kwargs['use_nat_gateway'] = True
+                        return component_kwargs
+
+                    def it_raises(component_kwargs):
+                        import strongmind_deployment.container
+                        with pytest.raises(ValueError, match='use_nat_gateway'):
+                            strongmind_deployment.container.ContainerComponent("container", **component_kwargs)
+
+            def describe_unknown_value():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['ingress'] = 'closed'
+                    return component_kwargs
+
+                def it_raises(component_kwargs):
+                    import strongmind_deployment.container
+                    with pytest.raises(ValueError, match='ingress must be one of'):
+                        strongmind_deployment.container.ContainerComponent("container", **component_kwargs)
+
         @pulumi.runtime.test
         def its_execution_role_has_an_arn(sut):
             return assert_output_equals(sut.execution_role.arn,

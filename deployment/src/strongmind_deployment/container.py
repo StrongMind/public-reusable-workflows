@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 from datetime import datetime, timezone, timedelta
+from enum import Enum
 
 import pulumi
 import pulumi_aws as aws
@@ -18,6 +19,13 @@ from strongmind_deployment import operations
 from strongmind_deployment.util import create_ecs_cluster, qualify_component_name
 from strongmind_deployment.worker_autoscale import WorkerAutoscaleComponent
 from strongmind_deployment.autotag import component_tags
+
+
+class Ingress(str, Enum):
+    """Values for ContainerComponent's `ingress` setting. Plain strings ("restricted") work too."""
+    OPEN = "open"
+    OPEN_AND_RESTRICTED = "open_and_restricted"
+    RESTRICTED = "restricted"
 
 
 class ContainerComponent(pulumi.ComponentResource):
@@ -76,6 +84,22 @@ class ContainerComponent(pulumi.ComponentResource):
         :key waf_mode: off (default) | count | block. Attaches an AWS WAF web ACL to the app's
                        CloudFront distribution (or its ALB with waf_attach="alb"). Each waf_*
                        key may also come from Pulumi config. See edge_waf.py for every waf_* key.
+        :key enable_execute_command: Whether ECS Exec is on for the service. Defaults to True.
+        :key ingress: Inbound rules on the security group awsx creates for the service (an `Ingress` value or its
+                      string). The group itself is kept
+                      (same ID), only its inline ingress rules change. One of:
+                      - "open" (default): all traffic from 0.0.0.0/0 and ::/0, as awsx creates it.
+                      - "open_and_restricted": rollout step 1. Keeps the open rule and adds tcp container_port from
+                        the load balancer's security group. Services without a load balancer stay open.
+                      - "restricted": rollout step 2. Only tcp container_port from the load balancer's security
+                        group; no inbound rules for services without a load balancer (workers, migrations).
+                      Deploy "open_and_restricted" before "restricted": on an inline-rule change the AWS provider
+                      revokes removed rules before it authorizes added ones, so a one-step change from "open" to
+                      "restricted" leaves the group with no inbound rules for a moment.
+                      Only container_port is opened; extra ports from port_mappings/additional_port_mappings are not.
+                      Not supported with use_nat_gateway, which passes its own network configuration and so has no
+                      awsx-created group. If the setting doesn't reach that group, the preview fails rather than
+                      leaving the group open.
         """
         super().__init__('strongmind:global_build:commons:container', name, None, opts)
         stack = pulumi.get_stack()
@@ -129,6 +153,14 @@ class ContainerComponent(pulumi.ComponentResource):
         self.peak_min_capacity = kwargs.get('peak_min_capacity')
         self.use_nat_gateway = kwargs.get('use_nat_gateway', False)
         self.stop_timeout = kwargs.get('stop_timeout')
+        self.enable_execute_command = kwargs.get('enable_execute_command', True)
+        ingress = kwargs.get('ingress', Ingress.OPEN)
+        try:
+            self.ingress = Ingress(ingress)
+        except ValueError:
+            raise ValueError(f"ingress must be one of {[mode.value for mode in Ingress]}, got {ingress!r}") from None
+        if self.ingress != Ingress.OPEN and self.use_nat_gateway:
+            raise ValueError("ingress other than 'open' is not supported with use_nat_gateway")
 
         project = pulumi.get_project()
         self.namespace = kwargs.get('namespace', f"{project}-{stack}")
@@ -425,7 +457,13 @@ class ContainerComponent(pulumi.ComponentResource):
         
         # Build dependencies list including sidecar log groups
         service_dependencies = [self.logs] + self.sidecar_log_groups
-        
+        fargate_service_name = qualify_component_name(f'{service_name}', self.kwargs)
+        fargate_service_opts = dict(parent=self, ignore_changes=["desired_count"], depends_on=service_dependencies)
+        self.fargate_service_transforms = []
+        if self.ingress != Ingress.OPEN:
+            self.fargate_service_transforms.append(self._security_group_ingress_transform(fargate_service_name))
+            fargate_service_opts['transforms'] = self.fargate_service_transforms
+
         fargate_service_kwargs = dict(
             name=self.namespace,
             desired_count=self.desired_count,
@@ -433,11 +471,11 @@ class ContainerComponent(pulumi.ComponentResource):
             continue_before_steady_state=True,
             health_check_grace_period_seconds=600 if self.need_load_balancer else None,
             propagate_tags="SERVICE",
-            enable_execute_command=True,
+            enable_execute_command=self.enable_execute_command,
             task_definition_args=self.task_definition_args,
             deployment_maximum_percent=self.deployment_maximum_percent,
             tags=self.tags,
-            opts=pulumi.ResourceOptions(parent=self, ignore_changes=["desired_count"], depends_on=service_dependencies),
+            opts=pulumi.ResourceOptions(**fargate_service_opts),
         )
 
         if self._private_subnet_ids:
@@ -449,9 +487,13 @@ class ContainerComponent(pulumi.ComponentResource):
             fargate_service_kwargs['assign_public_ip'] = True
 
         self.fargate_service = awsx.ecs.FargateService(
-            qualify_component_name(f'{service_name}', self.kwargs),
+            fargate_service_name,
             **fargate_service_kwargs,
         )
+        if self.fargate_service_transforms:
+            # awsx registers its children before the service's URN resolves, so by then the
+            # transform has run. Fail the preview rather than leave the group open silently.
+            self.fargate_service.urn.apply(self._check_security_group_rewritten)
 
         if self.kwargs.get('autoscale'):
             self.autoscaling()
@@ -465,6 +507,50 @@ class ContainerComponent(pulumi.ComponentResource):
                                                                **self.kwargs)
 
         self.register_outputs({})
+
+    def _security_group_ingress_transform(self, fargate_service_name):
+        """Rewrite the inline ingress of the security group awsx 1.x creates for the service.
+
+        awsx names that group "<service name>-sg" and makes it a child of the FargateService, so a
+        transform on the service reaches it and the group keeps its URN and ID.
+        Properties arrive in wire (camelCase) form.
+        """
+        group_name = f"{fargate_service_name}-sg"
+        self.security_group_rewritten = False
+
+        def transform(args: pulumi.ResourceTransformArgs):
+            if args.type_ != 'aws:ec2/securityGroup:SecurityGroup' or args.name != group_name:
+                return None
+            self.security_group_rewritten = True
+            ingress = self._load_balancer_ingress()
+            if self.ingress == Ingress.OPEN_AND_RESTRICTED:
+                ingress = list(args.props.get('ingress') or []) + ingress
+            opts = args.opts
+            if self.need_load_balancer:
+                # Returned props lose their dependencies, so restore the one on the LB group
+                # (delete/replace ordering).
+                opts = pulumi.ResourceOptions.merge(opts, pulumi.ResourceOptions(depends_on=[self.alb.security_group]))
+            return pulumi.ResourceTransformResult(props={**args.props, 'ingress': ingress}, opts=opts)
+
+        transform.group_name = group_name
+        return transform
+
+    def _check_security_group_rewritten(self, fargate_service_urn):
+        if not self.security_group_rewritten:
+            raise RuntimeError(
+                f"ingress={self.ingress.value!r} did not reach the security group awsx creates for "
+                f"{fargate_service_urn}; the group would stay open to 0.0.0.0/0 and ::/0.")
+
+    def _load_balancer_ingress(self):
+        if not self.need_load_balancer:
+            return []
+        return [{
+            'description': 'From the load balancer',
+            'protocol': 'tcp',
+            'fromPort': self.container_port,
+            'toPort': self.container_port,
+            'securityGroups': [self.alb.security_group.id],
+        }]
 
     def add_datadog(self):
         if any(getattr(sidecar, 'name', None) == datadog.AGENT_CONTAINER_NAME for sidecar in self.sidecar_containers):
