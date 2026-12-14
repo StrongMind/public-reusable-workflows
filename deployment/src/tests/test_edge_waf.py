@@ -1,3 +1,5 @@
+import json
+
 import pulumi
 import pytest
 from pytest_describe import behaves_like
@@ -78,6 +80,20 @@ def describe_build_rules():
         def it_counts_every_rule(rules):
             for rule in rules:
                 assert rule.get("override_action", rule.get("action")) == {"count": {}}
+
+        def it_never_blocks_with_every_option_set():
+            loaded = settings(
+                waf_mode="count",
+                waf_count_rules=["SQLi_BODY", "GenericLFI_BODY"],
+                waf_reblocks={"CrossSiteScripting_BODY": ["/api/ai_conversations/"],
+                              "SQLi_QUERYARGUMENTS": ["/ims/oneroster/"]},
+                waf_bot_control_exempt_prefixes=["/api/", "/lti/"],
+                waf_allowlist_cidrs=["192.0.2.10", "198.51.100.0/24"],
+                waf_rate_limit=2000,
+            )
+            rules = edge_waf.build_rules("app", loaded, ALLOWLIST_ARN)
+            assert {"xss-body-reblock", "sqli-query-reblock", "rate-per-ip"} <= {r["name"] for r in rules}
+            assert '"block"' not in json.dumps(rules)
 
         def it_orders_the_baseline(rules):
             assert [r["name"] for r in rules] == [
@@ -229,6 +245,10 @@ def describe_log_group_name():
         assert edge_waf.log_group_name("di-data-pipeline-api", "alb") == "aws-waf-logs-di-data-pipeline-api-alb"
 
 
+def assert_all_us_east_1(regions):
+    assert list(regions) == ["us-east-1"] * len(regions)
+
+
 @behaves_like(a_pulumi_containerized_app)
 def describe_container_with_waf():
     def describe_when_off():
@@ -266,11 +286,27 @@ def describe_container_with_waf():
         def it_does_not_associate_with_the_alb(sut):
             assert sut.edge_waf.association is None
 
+        @pulumi.runtime.test
+        def it_puts_every_cloudfront_scope_resource_in_us_east_1(sut):
+            children = [sut.edge_waf.web_acl, sut.edge_waf.allowlist, sut.edge_waf.log_group, sut.edge_waf.logging]
+            providers = [child._provider for child in children]
+            assert all(p is not None for p in providers)
+            return pulumi.Output.all(*[p.region for p in providers]).apply(
+                lambda regions: assert_all_us_east_1(regions))
+
+        @pulumi.runtime.test
+        def it_samples_no_requests(sut):
+            def check(config):
+                assert config["sampled_requests_enabled"] is False
+            return sut.edge_waf.web_acl.visibility_config.apply(check)
+
     def describe_attached_to_the_alb():
         @pytest.fixture
         def component_kwargs(component_kwargs):
             component_kwargs["waf_mode"] = "count"
             component_kwargs["waf_attach"] = "alb"
+            # DNS on the ALB, as di-data-pipeline-api has it.
+            component_kwargs["cname"] = False
             return component_kwargs
 
         @pulumi.runtime.test
@@ -280,6 +316,12 @@ def describe_container_with_waf():
         @pulumi.runtime.test
         def it_associates_the_acl_with_the_load_balancer(sut):
             return assert_outputs_equal(sut.edge_waf.association.resource_arn, sut.load_balancer.arn)
+
+        def it_refuses_an_alb_behind_cloudfront_dns(pulumi_set_mocks, component_kwargs):
+            from strongmind_deployment.container import ContainerComponent
+            component_kwargs["cname"] = True
+            with pytest.raises(ValueError, match="edge IPs"):
+                ContainerComponent("container", **component_kwargs)
 
 
 from tests.test_rails import a_pulumi_rails_app  # noqa: E402
@@ -311,6 +353,7 @@ def describe_rails_with_waf():
         def component_kwargs(component_kwargs):
             component_kwargs["waf_mode"] = "count"
             component_kwargs["waf_attach"] = "alb"
+            component_kwargs["cname"] = False
             component_kwargs["need_worker"] = True
             return component_kwargs
 

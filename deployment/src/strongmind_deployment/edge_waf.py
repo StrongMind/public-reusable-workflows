@@ -354,7 +354,8 @@ def build_rules(namespace, settings, allowlist_arn):
                     "aggregate_key_type": "IP",
                     "scope_down_statement": not_allowlisted,
                 }},
-                "visibility_config": visibility("rate-per-ip", True),
+                # Unsampled: in count mode this matches heavy legitimate callers too.
+                "visibility_config": visibility("rate-per-ip", False),
             })
 
     # WAF cannot path-scope a managed sub-rule, but a counted sub-rule still adds its label,
@@ -475,7 +476,9 @@ class EdgeWaf(pulumi.ComponentResource):
             visibility_config={
                 "cloudwatch_metrics_enabled": True,
                 "metric_name": f"{namespace}-{suffix}-waf"[:128],
-                "sampled_requests_enabled": True,
+                # Unsampled: ACL-level sampling covers default-action requests, most of them
+                # authenticated, and log redaction does not apply to samples.
+                "sampled_requests_enabled": False,
             },
             tags=tags,
             opts=child,

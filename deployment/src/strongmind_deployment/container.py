@@ -836,6 +836,12 @@ class ContainerComponent(pulumi.ComponentResource):
             return
         if settings["attach"] == "cloudfront" and not kwargs.get('use_cloudfront', True):
             raise ValueError("waf_mode needs CloudFront, or waf_attach='alb' for an app without it")
+        # Behind CloudFront the regional ACL sees edge IPs, not clients, so IP reputation, the
+        # allowlist and the rate rule would match the wrong address. cname=False leaves the
+        # app's DNS on the ALB, so its callers reach it directly.
+        if settings["attach"] == "alb" and kwargs.get('use_cloudfront', True) and kwargs.get('cname', True):
+            raise ValueError("waf_attach='alb' behind CloudFront sees edge IPs, not clients; "
+                             "use waf_attach='cloudfront', or cname=False if callers reach the ALB directly")
         if settings["attach"] == "alb":
             self.edge_waf = edge_waf.EdgeWaf(
                 qualify_component_name("alb-waf", self.kwargs),
