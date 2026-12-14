@@ -37,6 +37,10 @@ def describe_otel_lambda():
 
         def it_exports_traces_to_the_extension_on_localhost(sut):
             assert sut["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] == "http://localhost:4318/v1/traces"
+            assert sut["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] == "http/protobuf"
+
+        def it_keeps_every_span_instead_of_following_the_x_ray_parent(sut):
+            assert sut["OTEL_TRACES_SAMPLER"] == "always_on"
             assert sut["DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT"] == "localhost:4318"
 
         def it_reads_the_api_key_from_the_secret_and_reloads_it_within_an_hour(sut, secret_arn):

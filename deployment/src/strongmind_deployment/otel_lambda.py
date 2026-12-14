@@ -41,6 +41,8 @@ def otel_lambda_env_vars(service_name, env_name, api_key_secret_arn=None):
         "OTEL_RESOURCE_ATTRIBUTES": f"deployment.environment.name={env_name}",
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"http://localhost:{OTLP_HTTP_PORT}/v1/traces",
         "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
+        # Lambda passes a not-sampled X-Ray parent unless Active tracing is on; the default parent-based sampler would drop every span.
+        "OTEL_TRACES_SAMPLER": "always_on",
         "OTEL_METRICS_EXPORTER": "none",
         "OTEL_LOGS_EXPORTER": "none",
         "DD_SITE": "datadoghq.com",
