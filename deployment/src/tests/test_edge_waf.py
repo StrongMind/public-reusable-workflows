@@ -190,6 +190,31 @@ def describe_association_config():
             "request_bodies": [{"cloudfronts": [{"default_size_inspection_limit": "KB_64"}]}]}
 
 
+def describe_logging_filter():
+    def it_logs_everything_in_count_mode():
+        assert edge_waf.logging_filter(settings(waf_mode="count")) is None
+
+    def it_logs_everything_while_one_group_still_counts():
+        assert edge_waf.logging_filter(settings(waf_mode="block", waf_group_modes={"sqli": "count"})) is None
+
+    def it_logs_everything_in_block_mode_if_a_group_is_moved_back_to_count():
+        assert edge_waf.logging_filter(settings(waf_mode="block", waf_group_modes={"bot_control": "count"})) is None
+
+    def it_ignores_a_counted_group_that_is_excluded():
+        f = edge_waf.logging_filter(settings(waf_mode="block", waf_group_modes={"bot_control": "count"},
+                                             waf_excluded_groups=["bot_control"]))
+        assert f is not None
+
+    def it_filters_to_matches_once_every_group_blocks():
+        f = edge_waf.logging_filter(settings(waf_mode="block"))
+        assert f["default_behavior"] == "DROP"
+        actions = [c["action_condition"]["action"] for c in f["filters"][0]["conditions"]]
+        assert actions == ["BLOCK", "COUNT", "EXCLUDED_AS_COUNT"]
+
+    def it_keeps_filtering_while_only_the_rate_rule_counts():
+        assert edge_waf.logging_filter(settings(waf_mode="block")) is not None
+
+
 def describe_log_group_name():
     def it_matches_the_shared_resource_policy_patterns():
         assert edge_waf.log_group_name("central", "cloudfront") == "aws-waf-logs-central-edge"
@@ -222,6 +247,12 @@ def describe_container_with_waf():
         def it_logs_to_a_prefixed_group(sut, app_name, stack):
             return assert_outputs_equal(sut.edge_waf.log_group.name,
                                         pulumi.Output.from_input(f"aws-waf-logs-{stack}-{app_name}-edge"))
+
+        @pulumi.runtime.test
+        def it_logs_every_request_while_counting(sut):
+            def check(f):
+                assert not f
+            return sut.edge_waf.logging.logging_filter.apply(check)
 
         @pulumi.runtime.test
         def it_does_not_associate_with_the_alb(sut):

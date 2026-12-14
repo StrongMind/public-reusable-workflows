@@ -382,6 +382,35 @@ def log_group_name(namespace, attach):
     return f"aws-waf-logs-{namespace}-{'edge' if attach == 'cloudfront' else 'alb'}"
 
 
+def logging_filter(settings):
+    """Log filter for the ACL, or None to log every request.
+
+    While any managed group is counted as a whole (override action Count), log everything:
+    AWS documents that a COUNT action condition matches Count rules and rule-level Count
+    overrides, but not whether it matches a rule inside a group whose override action is
+    Count. The count window is when those records matter most, so it must not depend on that.
+    Once every included group blocks, keep only blocked or counted requests, so log volume
+    tracks matches rather than total traffic (allowed traffic stays in the AllowedRequests
+    metric). The rate rule is a plain Count rule, which COUNT is documented to match.
+    """
+    excluded = set(settings["excluded_groups"])
+    included = [g["key"] for g in MANAGED_GROUPS if g["key"] not in excluded]
+    if any(group_mode(settings, key) == "count" for key in included):
+        return None
+    return {
+        "default_behavior": "DROP",
+        "filters": [{
+            "behavior": "KEEP",
+            "requirement": "MEETS_ANY",
+            "conditions": [
+                {"action_condition": {"action": "BLOCK"}},
+                {"action_condition": {"action": "COUNT"}},
+                {"action_condition": {"action": "EXCLUDED_AS_COUNT"}},
+            ],
+        }],
+    }
+
+
 class EdgeWaf(pulumi.ComponentResource):
     """Web ACL, allowlist ip set and redacted CloudWatch logging for one app.
 
@@ -443,19 +472,7 @@ class EdgeWaf(pulumi.ComponentResource):
                 {"single_header": {"name": "x-api-key"}},
                 {"single_header": {"name": "proxy-authorization"}},
             ],
-            # Keep only requests a rule blocked or counted: log volume tracks matches, not total
-            # traffic. Allowed traffic stays visible in the AllowedRequests metric.
-            logging_filter={
-                "default_behavior": "DROP",
-                "filters": [{
-                    "behavior": "KEEP",
-                    "requirement": "MEETS_ANY",
-                    "conditions": [
-                        {"action_condition": {"action": "BLOCK"}},
-                        {"action_condition": {"action": "COUNT"}},
-                    ],
-                }],
-            },
+            logging_filter=logging_filter(settings),
             opts=pulumi.ResourceOptions.merge(child, pulumi.ResourceOptions(depends_on=[self.log_group])),
         )
 
