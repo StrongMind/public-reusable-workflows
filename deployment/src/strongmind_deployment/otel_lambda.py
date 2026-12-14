@@ -9,6 +9,8 @@ ADOT_PYTHON_LAYER = "arn:aws:lambda:us-west-2:615299751070:layer:AWSOpenTelemetr
 DATADOG_EXTENSION_LAYER = "arn:aws:lambda:us-west-2:464622532012:layer:Datadog-Extension:105"
 # ADR-0085 caps a cached secret at one hour.
 API_KEY_RELOAD_SECONDS = 3600
+# Not a secret; Workload Identity Federation needs it and an intake mapping for the function's role.
+DATADOG_ORG_UUID = "2b51eb30-b355-11f0-a121-4a83c4979c9b"
 
 
 def otel_lambda_layers():
@@ -16,13 +18,23 @@ def otel_lambda_layers():
     return [ADOT_PYTHON_LAYER, DATADOG_EXTENSION_LAYER]
 
 
-def otel_lambda_env_vars(service_name, env_name, api_key_secret_arn):
-    """Traces go over OTLP to the extension on localhost; it reads its API key from the secret at run time.
+def otel_lambda_env_vars(service_name, env_name, api_key_secret_arn=None):
+    """Traces go over OTLP to the extension on localhost.
 
+    With a secret ARN the extension reads its API key from it at run time. Without one it uses Workload
+    Identity Federation: the function's role gets a Datadog-managed key, so nothing is stored.
     The extension's own log shipping and enhanced metrics are off: logs stay on the Forwarder, and its
     OTLP endpoint takes traces only.
     """
+    if api_key_secret_arn is None:
+        auth = {"DD_ORG_UUID": DATADOG_ORG_UUID}
+    else:
+        auth = {
+            "DD_API_KEY_SECRET_ARN": api_key_secret_arn,
+            "DD_API_KEY_SECRET_RELOAD_INTERVAL": str(API_KEY_RELOAD_SECONDS),
+        }
     return {
+        **auth,
         "AWS_LAMBDA_EXEC_WRAPPER": "/opt/otel-instrument",
         "OTEL_AWS_APPLICATION_SIGNALS_ENABLED": "false",
         "OTEL_SERVICE_NAME": service_name,
@@ -34,8 +46,6 @@ def otel_lambda_env_vars(service_name, env_name, api_key_secret_arn):
         "DD_SITE": "datadoghq.com",
         "DD_ENV": env_name,
         "DD_SERVICE": service_name,
-        "DD_API_KEY_SECRET_ARN": api_key_secret_arn,
-        "DD_API_KEY_SECRET_RELOAD_INTERVAL": str(API_KEY_RELOAD_SECONDS),
         "DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT": f"localhost:{OTLP_HTTP_PORT}",
         "DD_SERVERLESS_LOGS_ENABLED": "false",
         "DD_ENHANCED_METRICS": "false",

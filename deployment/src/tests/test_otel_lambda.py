@@ -60,6 +60,22 @@ def describe_otel_lambda():
             assert sut["OTEL_METRICS_EXPORTER"] == "none"
             assert sut["OTEL_LOGS_EXPORTER"] == "none"
 
+    def describe_env_vars_with_workload_identity_federation():
+        @pytest.fixture
+        def sut(service_name, env_name):
+            return otel_lambda_env_vars(service_name, env_name)
+
+        def it_authenticates_with_the_org_uuid(sut):
+            assert sut["DD_ORG_UUID"] == "2b51eb30-b355-11f0-a121-4a83c4979c9b"
+
+        def it_names_no_secret_and_holds_no_key(sut):
+            assert not any(name.startswith("DD_API_KEY") for name in sut)
+            assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in sut
+
+        def it_still_exports_traces_to_the_extension(sut):
+            assert sut["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] == "http://localhost:4318/v1/traces"
+            assert sut["DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT"] == "localhost:4318"
+
     def describe_api_key_grant():
         @pytest.fixture
         def app_name(faker):
