@@ -9,7 +9,7 @@ import pulumi_awsx as awsx
 from botocore.stub import Stubber
 from pytest_describe import behaves_like
 
-from strongmind_deployment.container import ContainerComponent
+from strongmind_deployment.container import ContainerComponent, Ingress
 from strongmind_deployment.dynamo import DynamoComponent
 from strongmind_deployment.redis import QueueComponent, CacheComponent
 from strongmind_deployment.storage import StorageComponent
@@ -1473,3 +1473,74 @@ def describe_a_pulumi_rails_component():
                         assert tags['backup_policy'] == 'daily'
                         return True
                     return sut.reader_instances[0].tags.apply(check_tags)
+
+    def describe_ingress_and_execute_command_settings():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs['need_worker'] = True
+            return component_kwargs
+
+        @pytest.fixture(autouse=True)
+        def _transforms(mock_engine_accepts_transforms):
+            pass
+
+        def _containers(sut):
+            return [sut.migration_container, sut.web_container, sut.worker_container]
+
+        def _assert_exec_flags(sut, expected):
+            def check(values):
+                assert values == expected
+
+            return pulumi.Output.all(*[c.fargate_service.enable_execute_command for c in _containers(sut)]).apply(check)
+
+        def _rewritten_ingress(container):
+            [transform] = container.fargate_service_transforms
+            result = transform(pulumi.ResourceTransformArgs(
+                custom=True,
+                type_='aws:ec2/securityGroup:SecurityGroup',
+                name=f"{container.fargate_service._name}-sg",
+                props={'ingress': [{'protocol': '-1', 'fromPort': 0, 'toPort': 0,
+                                    'cidrBlocks': ['0.0.0.0/0'], 'ipv6CidrBlocks': ['::/0']}]},
+                opts=pulumi.ResourceOptions(),
+            ))
+            return result.props['ingress']
+
+        def describe_by_default():
+            @pulumi.runtime.test
+            def it_leaves_every_service_open(sut):
+                assert [c.fargate_service_transforms for c in _containers(sut)] == [[], [], []]
+
+            @pulumi.runtime.test
+            def it_keeps_ecs_exec_on_for_every_service(sut):
+                return _assert_exec_flags(sut, [True, True, True])
+
+        def describe_restricted():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['ingress'] = Ingress.RESTRICTED
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_allows_only_the_load_balancer_to_reach_the_web_service(sut):
+                [rule] = _rewritten_ingress(sut.web_container)
+                assert rule['securityGroups'] == [sut.web_container.alb.security_group.id]
+                assert (rule['protocol'], rule['fromPort'], rule['toPort']) == \
+                       ('tcp', sut.web_container.container_port, sut.web_container.container_port)
+
+            @pulumi.runtime.test
+            def it_removes_all_inbound_rules_from_the_worker(sut):
+                assert _rewritten_ingress(sut.worker_container) == []
+
+            @pulumi.runtime.test
+            def it_removes_all_inbound_rules_from_the_migration(sut):
+                assert _rewritten_ingress(sut.migration_container) == []
+
+        def describe_with_execute_command_disabled():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs['enable_execute_command'] = False
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_turns_ecs_exec_off_for_every_service(sut):
+                return _assert_exec_flags(sut, [False, False, False])
