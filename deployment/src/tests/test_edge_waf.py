@@ -168,11 +168,19 @@ def describe_build_rules():
             "SQLi_QUERYARGUMENTS": ["/ims/oneroster/"],
         }))
         xss = rules["xss-body-reblock"]["statement"]["and_statement"]["statements"]
-        assert xss[1]["not_statement"]["statements"][0]["byte_match_statement"]["search_string"] == "/api/ai_conversations/"
+        exempt = xss[1]["not_statement"]["statements"][0]["or_statement"]["statements"]
+        assert [(m["byte_match_statement"]["search_string"], m["byte_match_statement"]["positional_constraint"])
+                for m in exempt] == [("/api/ai_conversations/", "STARTS_WITH"), ("/api/ai_conversations", "EXACTLY")]
         sqli = rules["sqli-query-reblock"]
         assert sqli["statement"]["and_statement"]["statements"][0]["label_match_statement"]["key"] == \
             "awswaf:managed:aws:sql-database:SQLi_QueryArguments"
         assert "SQLi_QUERYARGUMENTS" in overrides(rules["AWSManagedRulesSQLiRuleSet"])
+
+    def it_keeps_bot_control_exemptions_to_the_prefix_only():
+        rules = rules_by_name(settings(waf_mode="count", waf_bot_control_exempt_prefixes=["/api/"]))
+        scope = rules["AWSManagedRulesBotControlRuleSet"]["statement"]["managed_rule_group_statement"]["scope_down_statement"]
+        match = scope["not_statement"]["statements"][0]["byte_match_statement"]
+        assert (match["search_string"], match["positional_constraint"]) == ("/api/", "STARTS_WITH")
 
     def it_adds_extra_count_rules_to_their_own_group():
         rules = rules_by_name(settings(waf_mode="block", waf_count_rules=["SQLi_BODY", "GenericLFI_BODY"]))

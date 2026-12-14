@@ -17,13 +17,15 @@ the same name, else the default.
   waf_count_rules     extra managed sub-rules to keep counted, e.g. ["SQLi_BODY"].
   waf_reblocks        {sub-rule: [exempt path prefixes]}. The sub-rule is counted inside
                       its group and a later rule blocks on its label everywhere except the
-                      prefixes. Default {"CrossSiteScripting_BODY": []}.
+                      prefixes, each also matching its collection path exactly ('/x/' also
+                      exempts '/x'). Default {"CrossSiteScripting_BODY": []}.
   waf_bot_control_exempt_prefixes  paths Bot Control never inspects (APIs, LTI, webhooks).
   waf_rate_limit      requests per source IP per 5 minutes (default 10000). The rate rule
                       counts unless waf_group_modes sets rate to block.
   waf_allowlist_cidrs CIDRs exempt from IP reputation and the rate rule. Stack config only:
                       this is a public repository.
-  waf_body_inspection_limit  KB_16 (default) .. KB_64; CloudFront only.
+  waf_body_inspection_limit  KB_16 (default) .. KB_64; CloudFront only; above KB_16 needs
+                             pulumi-aws 6+ in the app.
   waf_log_retention_days     default 90.
 
 Why these defaults (DEVOPS-16642):
@@ -102,8 +104,8 @@ MANAGED_GROUPS = [
             "SignalNonBrowserUserAgent",
             "SignalKnownBotDataCenter",
             "CategoryMonitoring",
-            # Course-file fetchers and link previews (iMessage, Slack): blocked on the
-            # courseplayer and support-site ACLs for no security gain.
+            # Course-file fetchers and chat link previews (iMessage, Slack): expected
+            # traffic, and blocking them gains nothing.
             "CategoryContentFetcher",
             "CategorySocialMedia",
         ],
@@ -257,24 +259,33 @@ def group_mode(settings, key):
     return "block" if settings["mode"] == "block" else "count"
 
 
-def _path_prefix_statement(prefixes):
-    """Normalized path starts with any prefix. Decoded twice then normalized, so traversal
-    spellings such as /api/../admin and /api/%252e%252e/admin do not inherit a match."""
-    matches = [
-        {
-            "byte_match_statement": {
-                "search_string": prefix,
-                "field_to_match": {"uri_path": {}},
-                "positional_constraint": "STARTS_WITH",
-                "text_transformations": [
-                    {"priority": 0, "type": "URL_DECODE"},
-                    {"priority": 1, "type": "URL_DECODE"},
-                    {"priority": 2, "type": "NORMALIZE_PATH"},
-                ],
-            }
+def _path_match(search_string, constraint):
+    return {
+        "byte_match_statement": {
+            "search_string": search_string,
+            "field_to_match": {"uri_path": {}},
+            "positional_constraint": constraint,
+            "text_transformations": [
+                {"priority": 0, "type": "URL_DECODE"},
+                {"priority": 1, "type": "URL_DECODE"},
+                {"priority": 2, "type": "NORMALIZE_PATH"},
+            ],
         }
-        for prefix in prefixes
-    ]
+    }
+
+
+def _path_prefix_statement(prefixes, include_collection=False):
+    """Normalized path starts with any prefix. Decoded twice then normalized, so traversal
+    spellings such as /api/../admin and /api/%252e%252e/admin do not inherit a match.
+
+    include_collection also matches each prefix without its trailing slash, exactly, so
+    '/api/messages/' covers the create route POST /api/messages and still not the sibling
+    /api/messages_archive. Used for re-block exemptions, where create bodies matter."""
+    matches = []
+    for prefix in prefixes:
+        matches.append(_path_match(prefix, "STARTS_WITH"))
+        if include_collection:
+            matches.append(_path_match(prefix.rstrip("/"), "EXACTLY"))
     return matches[0] if len(matches) == 1 else {"or_statement": {"statements": matches}}
 
 
@@ -341,7 +352,6 @@ def build_rules(namespace, settings, allowlist_arn):
                 "statement": {"rate_based_statement": {
                     "limit": settings["rate_limit"],
                     "aggregate_key_type": "IP",
-                    "evaluation_window_sec": 300,
                     "scope_down_statement": not_allowlisted,
                 }},
                 "visibility_config": visibility("rate-per-ip", True),
@@ -355,7 +365,7 @@ def build_rules(namespace, settings, allowlist_arn):
         match = {"label_match_statement": {"scope": "LABEL", "key": label}}
         statement = (
             {"and_statement": {"statements": [
-                match, {"not_statement": {"statements": [_path_prefix_statement(prefixes)]}}]}}
+                match, {"not_statement": {"statements": [_path_prefix_statement(prefixes, include_collection=True)]}}]}}
             if prefixes else match
         )
         add({
@@ -365,6 +375,11 @@ def build_rules(namespace, settings, allowlist_arn):
             "visibility_config": visibility(_REBLOCK_RULE_NAMES[rule], False),
         })
     return rules
+
+
+def _web_acl_supports_association_config():
+    import inspect
+    return "association_config" in inspect.signature(aws.wafv2.WebAcl._internal_init).parameters
 
 
 def association_config(limit):
@@ -437,6 +452,18 @@ class EdgeWaf(pulumi.ComponentResource):
             opts=child,
         )
 
+        # Apps pin pulumi-aws 5.x, whose WebAcl has no association_config argument at all,
+        # so pass it only when a stack raises the body limit (validated as 6.x-only below).
+        acl_extra = {}
+        assoc = association_config(settings["body_inspection_limit"]) if cloudfront else None
+        if assoc is not None:
+            if not _web_acl_supports_association_config():
+                raise ValueError(
+                    "waf_body_inspection_limit above KB_16 needs pulumi-aws 6 or later "
+                    "(WebAcl association_config); this stack installs an older pulumi-aws"
+                )
+            acl_extra["association_config"] = assoc
+
         self.web_acl = aws.wafv2.WebAcl(
             f"{name}-acl",
             name=f"{namespace}-{suffix}-waf"[:128],
@@ -444,7 +471,7 @@ class EdgeWaf(pulumi.ComponentResource):
             scope=scope,
             default_action={"allow": {}},
             rules=self.allowlist.arn.apply(lambda arn: build_rules(namespace, settings, arn)),
-            association_config=association_config(settings["body_inspection_limit"]) if cloudfront else None,
+            **acl_extra,
             visibility_config={
                 "cloudwatch_metrics_enabled": True,
                 "metric_name": f"{namespace}-{suffix}-waf"[:128],
