@@ -1341,7 +1341,7 @@ def describe_container():
             def it_adds_the_datadog_agent_sidecar(sut, agent):
                 assert len(sut.sidecar_containers) == 1
                 assert agent.name == "datadog-agent"
-                assert agent.image == "gcr.io/datadoghq/agent:7.84.5"
+                assert agent.image == "gcr.io/datadoghq/agent:7.86.1"
 
             @pulumi.runtime.test
             def it_reserves_no_cpu_for_the_agent(agent):
