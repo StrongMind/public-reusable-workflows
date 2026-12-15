@@ -22,10 +22,11 @@ def describe_otel_lambda():
         return f"arn:aws:secretsmanager:us-west-2:123456789012:secret:{faker.word()}/dev/datadog-telemetry-api-key-AbCdEf"
 
     def describe_layers():
-        def it_adds_the_adot_sdk_and_the_datadog_extension():
-            layers = otel_lambda_layers()
-            assert any(":layer:AWSOpenTelemetryDistroPython:" in arn for arn in layers)
-            assert any(":layer:Datadog-Extension:" in arn for arn in layers)
+        def it_adds_the_pinned_adot_sdk_and_datadog_extension():
+            assert otel_lambda_layers() == [
+                "arn:aws:lambda:us-west-2:615299751070:layer:AWSOpenTelemetryDistroPython:39",
+                "arn:aws:lambda:us-west-2:464622532012:layer:Datadog-Extension:106",
+            ]
 
         def it_adds_no_datadog_tracing_layer():
             assert not any(":layer:Datadog-Python" in arn for arn in otel_lambda_layers())
@@ -40,12 +41,25 @@ def describe_otel_lambda():
             assert sut["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] == "http/protobuf"
             assert sut["DD_OTLP_CONFIG_RECEIVER_PROTOCOLS_HTTP_ENDPOINT"] == "localhost:4318"
 
+        def it_starts_the_function_through_the_adot_wrapper(sut):
+            assert sut["AWS_LAMBDA_EXEC_WRAPPER"] == "/opt/otel-instrument"
+
+        def it_sends_to_the_us1_datadog_site(sut):
+            assert sut["DD_SITE"] == "datadoghq.com"
+
+        def it_limits_how_long_an_export_can_hold_the_function(sut):
+            assert sut["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT"] == "2"
+
+        def it_rejects_an_empty_secret_arn(service_name, env_name):
+            with pytest.raises(ValueError):
+                otel_lambda_env_vars(service_name, env_name, "")
+
         def it_keeps_every_span_instead_of_following_the_x_ray_parent(sut):
             assert sut["OTEL_TRACES_SAMPLER"] == "always_on"
 
         def it_reads_the_api_key_from_the_secret_and_reloads_it_within_an_hour(sut, secret_arn):
             assert sut["DD_API_KEY_SECRET_ARN"] == secret_arn
-            assert 0 < int(sut["DD_API_KEY_SECRET_RELOAD_INTERVAL"]) <= 3600
+            assert sut["DD_API_KEY_SECRET_RELOAD_INTERVAL"] == "3600"
 
         def it_never_holds_the_api_key_itself(sut):
             assert "DD_API_KEY" not in sut
@@ -72,8 +86,12 @@ def describe_otel_lambda():
         def it_authenticates_with_the_org_uuid(sut):
             assert sut["DD_ORG_UUID"] == "2b51eb30-b355-11f0-a121-4a83c4979c9b"
 
+        def it_retries_the_key_lookup_within_an_hour(sut):
+            assert sut["DD_API_KEY_SECRET_RELOAD_INTERVAL"] == "3600"
+
         def it_names_no_secret_and_holds_no_key(sut):
-            assert not any(name.startswith("DD_API_KEY") for name in sut)
+            assert "DD_API_KEY" not in sut
+            assert "DD_API_KEY_SECRET_ARN" not in sut
             assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in sut
 
         def it_still_exports_traces_to_the_extension(sut):
