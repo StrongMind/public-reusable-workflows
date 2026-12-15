@@ -44,6 +44,14 @@ renamed label fails open, so re-check _REBLOCK_LABELS with
   aws wafv2 describe-managed-rule-group --vendor-name AWS --name <group> \
     --scope CLOUDFRONT --version-name <pin> --region us-east-1 --query 'AvailableLabels[].Name'
 Labels below were checked at the pinned versions, both scopes, on 2026-12-12.
+
+Expected preview noise on pulumi-aws 5 (DEVOPS-16654): every deploy shows the web ACL with
+[diff: ~rules] and updates it, even when nothing changed. pulumi-aws 5 reads an empty
+action block (count: {}, block: {}, none: {}) back as null, so state never matches the
+code. The rules written are identical, so traffic is unaffected. Read the code diff, not
+the preview, to see whether rules really changed. Do not add ignore_changes on rules: it
+would also hide real changes, such as a switch to block. Upgrading the app to pulumi-aws 6
+removes the noise.
 """
 
 import ipaddress
