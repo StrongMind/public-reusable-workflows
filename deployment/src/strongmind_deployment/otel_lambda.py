@@ -1,5 +1,4 @@
 import json
-import os
 
 import pulumi
 import pulumi_aws as aws
@@ -10,8 +9,8 @@ ADOT_PYTHON_LAYER = "arn:aws:lambda:us-west-2:615299751070:layer:AWSOpenTelemetr
 DATADOG_EXTENSION_LAYER = "arn:aws:lambda:us-west-2:464622532012:layer:Datadog-Extension:105"
 # ADR-0085 caps a cached secret at one hour.
 API_KEY_RELOAD_SECONDS = 3600
-# Workload Identity Federation reads the org UUID from the deploy's environment, so no org value lives here.
-ORG_UUID_ENV_VAR = "DATADOG_ORG_UUID"
+# Not a secret: an identifier. Workload Identity Federation still needs an intake mapping for the function's role.
+DATADOG_ORG_UUID = "2b51eb30-b355-11f0-a121-4a83c4979c9b"
 
 
 def otel_lambda_layers():
@@ -28,10 +27,7 @@ def otel_lambda_env_vars(service_name, env_name, api_key_secret_arn=None):
     OTLP endpoint takes traces only.
     """
     if api_key_secret_arn is None:
-        org_uuid = os.environ.get(ORG_UUID_ENV_VAR)
-        if not org_uuid:
-            raise ValueError(f"Workload Identity Federation needs {ORG_UUID_ENV_VAR} set in the deploy's environment")
-        auth = {"DD_ORG_UUID": org_uuid}
+        auth = {"DD_ORG_UUID": DATADOG_ORG_UUID}
     else:
         auth = {
             "DD_API_KEY_SECRET_ARN": api_key_secret_arn,
