@@ -14,7 +14,10 @@ DATADOG_ORG_UUID = "2b51eb30-b355-11f0-a121-4a83c4979c9b"
 
 
 def otel_lambda_layers():
-    """Python functions only: ADOT supplies the Python OTel SDK and Lambda instrumentation; the Datadog Extension receives its OTLP."""
+    """Python functions only: ADOT supplies the Python OTel SDK and Lambda instrumentation; the Datadog Extension receives its OTLP.
+
+    Both layers run inside the function's memory limit, so raise memory_size when adopting them: running out fails the invocation.
+    """
     return [ADOT_PYTHON_LAYER, DATADOG_EXTENSION_LAYER]
 
 
@@ -55,7 +58,10 @@ def otel_lambda_env_vars(service_name, env_name, api_key_secret_arn=None):
 
 
 def grant_api_key_read(name, role_name, api_key_secret_arn, opts=None):
-    """Lets the function's role read only its own Datadog API key secret."""
+    """Lets the function's role read only its own Datadog API key secret.
+
+    Enough for the default aws/secretsmanager key; a secret on a customer-managed KMS key also needs kms:Decrypt on that key.
+    """
     policy = pulumi.Output.from_input(api_key_secret_arn).apply(lambda arn: json.dumps({
         "Version": "2012-10-17",
         "Statement": [{"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": arn}],
