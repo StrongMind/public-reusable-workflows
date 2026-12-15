@@ -66,11 +66,22 @@ def describe_otel_lambda():
 
     def describe_env_vars_with_workload_identity_federation():
         @pytest.fixture
-        def sut(service_name, env_name):
+        def org_uuid(faker, monkeypatch):
+            value = faker.uuid4()
+            monkeypatch.setenv("DATADOG_ORG_UUID", value)
+            return value
+
+        @pytest.fixture
+        def sut(service_name, env_name, org_uuid):
             return otel_lambda_env_vars(service_name, env_name)
 
-        def it_authenticates_with_the_org_uuid(sut):
-            assert sut["DD_ORG_UUID"] == "2b51eb30-b355-11f0-a121-4a83c4979c9b"
+        def it_authenticates_with_the_org_uuid_from_the_deploy_environment(sut, org_uuid):
+            assert sut["DD_ORG_UUID"] == org_uuid
+
+        def it_refuses_to_deploy_without_the_org_uuid(service_name, env_name, monkeypatch):
+            monkeypatch.delenv("DATADOG_ORG_UUID", raising=False)
+            with pytest.raises(ValueError, match="DATADOG_ORG_UUID"):
+                otel_lambda_env_vars(service_name, env_name)
 
         def it_names_no_secret_and_holds_no_key(sut):
             assert not any(name.startswith("DD_API_KEY") for name in sut)
