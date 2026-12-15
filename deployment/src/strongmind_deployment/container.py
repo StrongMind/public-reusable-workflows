@@ -14,6 +14,7 @@ from pulumi_cloudflare import Record
 
 from strongmind_deployment import alb
 from strongmind_deployment import datadog
+from strongmind_deployment import edge_waf
 from strongmind_deployment import operations
 from strongmind_deployment.util import create_ecs_cluster, qualify_component_name
 from strongmind_deployment.worker_autoscale import WorkerAutoscaleComponent
@@ -80,6 +81,9 @@ class ContainerComponent(pulumi.ComponentResource):
         :key nat_gateway_cidrs: Tuple of two CIDR blocks for private subnets when use_nat_gateway is True.
                                Must not overlap with existing subnets in the VPC.
                                Defaults to ("172.31.128.0/20", "172.31.144.0/20").
+        :key waf_mode: off (default) | count | block. Attaches an AWS WAF web ACL to the app's
+                       CloudFront distribution (or its ALB with waf_attach="alb"). Each waf_*
+                       key may also come from Pulumi config. See edge_waf.py for every waf_* key.
         :key enable_execute_command: Whether ECS Exec is on for the service. Defaults to True.
         :key ingress: Inbound rules on the security group awsx creates for the service (an `Ingress` value or its
                       string). The group itself is kept
@@ -141,6 +145,8 @@ class ContainerComponent(pulumi.ComponentResource):
         self.strongmind_service_updates_topic_arn = os.environ.get('STRONGMIND_SERVICE_UPDATES_TOPIC_ARN')
         self.deployment_maximum_percent = kwargs.get('deployment_maximum_percent', 200)
         self.cloudfront_distribution = None
+        self.edge_waf = None
+        self.waf_settings = edge_waf.resolve_settings(kwargs)
         self.scheduled_scaling = kwargs.get('scheduled_scaling', False)
         self.pre_scale_time = kwargs.get('pre_scale_time')
         self.post_scale_time = kwargs.get('post_scale_time')
@@ -905,8 +911,35 @@ class ContainerComponent(pulumi.ComponentResource):
                                                                                                           )
                                                                                                           )
 
+        self.setup_waf(project, stack, kwargs)
         if kwargs.get('use_cloudfront', True):
             self.setup_cloudfront(project, stack)
+
+    def setup_waf(self, project, stack, kwargs):
+        """Create the ALB-attached ACL here; the CloudFront one is made in setup_cloudfront."""
+        settings = self.waf_settings
+        if settings["mode"] == "off":
+            return
+        if settings["attach"] == "cloudfront" and not kwargs.get('use_cloudfront', True):
+            raise ValueError("waf_mode needs CloudFront, or waf_attach='alb' for an app without it")
+        # Behind CloudFront the regional ACL sees edge IPs, not clients, so IP reputation, the
+        # allowlist and the rate rule would match the wrong address. cname=False leaves the
+        # app's DNS on the ALB, so its callers reach it directly.
+        if settings["attach"] == "alb" and kwargs.get('use_cloudfront', True) and kwargs.get('cname', True):
+            raise ValueError("waf_attach='alb' behind CloudFront sees edge IPs, not clients; "
+                             "use waf_attach='cloudfront', or cname=False if callers reach the ALB directly")
+        if settings["attach"] == "alb":
+            self.edge_waf = edge_waf.EdgeWaf(
+                qualify_component_name("alb-waf", self.kwargs),
+                namespace=self._waf_namespace(project, stack),
+                settings=settings,
+                tags=self.tags,
+                load_balancer_arn=self.load_balancer.arn,
+                opts=pulumi.ResourceOptions(parent=self),
+            )
+
+    def _waf_namespace(self, project, stack):
+        return self.kwargs.get('namespace', project if stack == "prod" else f"{stack}-{project}")
 
     def setup_nat_gateway(self, kwargs):
         """Create a NAT Gateway so ECS tasks get a static outbound IP.
@@ -1063,6 +1096,18 @@ class ContainerComponent(pulumi.ComponentResource):
         # Include all domains in CloudFront aliases
         aliases = [full_name] + additional_domains
 
+        web_acl_id = None
+        if self.waf_settings["mode"] != "off" and self.waf_settings["attach"] == "cloudfront":
+            self.edge_waf = edge_waf.EdgeWaf(
+                qualify_component_name("edge-waf", self.kwargs),
+                namespace=self._waf_namespace(project, stack),
+                settings=self.waf_settings,
+                tags=self.tags,
+                provider=aws_east_1,
+                opts=pulumi.ResourceOptions(parent=self),
+            )
+            web_acl_id = self.edge_waf.web_acl.arn
+
         self.cloudfront_distribution = aws.cloudfront.Distribution(
             qualify_component_name("cloudfront", self.kwargs),
             enabled=True,
@@ -1126,6 +1171,7 @@ class ContainerComponent(pulumi.ComponentResource):
                     restriction_type="none"
                 )
             ),
+            web_acl_id=web_acl_id,
             tags=self.tags,
         )
 

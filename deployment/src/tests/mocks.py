@@ -155,6 +155,10 @@ def get_pulumi_mocks(faker, fake_password=None, secret_string="{}"):
                 }
                 return [arn, outputs]
 
+            if args.typ in ("aws:wafv2/ipSet:IpSet", "aws:wafv2/webAcl:WebAcl"):
+                outputs = {**args.inputs, "arn": f"arn:aws:wafv2:us-east-1:123456789012:global/{args.name}/{faker.uuid4()}"}
+            if args.typ == "aws:cloudwatch/logGroup:LogGroup" and "arn" not in outputs:
+                outputs = {**outputs, "arn": f"arn:aws:logs:us-east-1:123456789012:log-group:{args.inputs.get('name', args.name)}"}
             return [args.name + '_id', outputs]
 
         def call(self, args: pulumi.runtime.MockCallArgs):
