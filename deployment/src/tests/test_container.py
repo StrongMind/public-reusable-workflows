@@ -1156,7 +1156,7 @@ def describe_container():
 
         @pulumi.runtime.test
         def it_sets_retention(sut):
-            return assert_output_equals(sut.logs.retention_in_days, 90)
+            return assert_output_equals(sut.logs.retention_in_days, 365)
 
         @pulumi.runtime.test
         def it_has_no_filters(sut):
@@ -1286,7 +1286,7 @@ def describe_container():
 
             @pulumi.runtime.test
             def it_sets_retention_for_sidecar_logs(sut):
-                return assert_output_equals(sut.sidecar_log_groups[0].retention_in_days, 90)
+                return assert_output_equals(sut.sidecar_log_groups[0].retention_in_days, 365)
             
             @pulumi.runtime.test
             def it_updates_task_definition_with_service_specific_log_group(sut, app_name, stack):
