@@ -1606,3 +1606,32 @@ def describe_container():
                 assert container.get("stopTimeout") is None
 
             return pulumi.Output.all(sut.fargate_service.task_definition_args).apply(check_stop_timeout)
+
+
+def describe_secret_arn_from_value_from():
+    arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/stage/api-AbCdEf"
+
+    def it_keeps_a_bare_secret_arn():
+        from strongmind_deployment.container import secret_arn_from_value_from
+        assert secret_arn_from_value_from(arn) == arn
+
+    def it_drops_the_json_key_and_version_suffix():
+        from strongmind_deployment.container import secret_arn_from_value_from
+        assert secret_arn_from_value_from(f"{arn}:API_TOKEN::") == arn
+        assert secret_arn_from_value_from(f"{arn}:::abc-123") == arn
+
+    def it_rejects_anything_but_a_secrets_manager_arn():
+        from strongmind_deployment.container import secret_arn_from_value_from
+        for value_from in ["example/stage/api",
+                           "arn:aws:ssm:us-west-2:123456789012:parameter/example",
+                           "arn:aws:secretsmanager:us-west-2:123456789012:secret/example",
+                           None]:
+            with pytest.raises(ValueError):
+                secret_arn_from_value_from(value_from)
+
+
+def describe_value_from_of():
+    def it_reads_dicts_and_secret_args():
+        from strongmind_deployment.container import value_from_of
+        assert value_from_of({"name": "A", "valueFrom": "x"}) == "x"
+        assert value_from_of(awsx.ecs.TaskDefinitionSecretArgs(name="A", value_from="y")) == "y"

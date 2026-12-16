@@ -28,6 +28,21 @@ class Ingress(str, Enum):
     RESTRICTED = "restricted"
 
 
+def value_from_of(secret):
+    """valueFrom of a container secret given as a dict or as TaskDefinitionSecretArgs."""
+    if isinstance(secret, dict):
+        return secret.get('valueFrom', secret.get('value_from'))
+    return getattr(secret, 'value_from', None)
+
+
+def secret_arn_from_value_from(value_from):
+    """The secret ARN in an ECS valueFrom, without its :<json-key>:<version-stage>:<version-id> suffix."""
+    parts = (value_from or '').split(':')
+    if len(parts) < 7 or parts[0] != 'arn' or parts[2] != 'secretsmanager' or parts[5] != 'secret':
+        raise ValueError(f"scope_secret_access needs a full Secrets Manager ARN in each valueFrom, got {value_from!r}")
+    return ':'.join(parts[:7])
+
+
 class ContainerComponent(pulumi.ComponentResource):
     def __init__(self, name, opts=None, **kwargs):
         """
@@ -47,6 +62,10 @@ class ContainerComponent(pulumi.ComponentResource):
         :key secrets: A list of secrets to pass to the container. Each secret is a dictionary with the following keys:
         - name: The name of the secret.
         - value_from: The ARN of the secret.
+        :key scope_secret_access: Whether the execution role may read only the Secrets Manager secrets named in
+                                  `secrets` and in the sidecars' secrets, instead of every secret in the account.
+                                  Each valueFrom must then be a full Secrets Manager ARN, optionally followed by
+                                  `:<json-key>:<version-stage>:<version-id>`. Defaults to False.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
         :key autoscale_threshold The amount of allowable TargetResponseTime before we scale.
         :key use_cloudfront: Whether to create a CloudFront distribution in front of the ALB. Defaults to False.
@@ -130,6 +149,7 @@ class ContainerComponent(pulumi.ComponentResource):
         self.command = kwargs.get('command')
         self.env_vars = kwargs.get('env_vars', {})
         self.secrets = kwargs.get('secrets', [])
+        self.scope_secret_access = kwargs.get('scope_secret_access', False)
         self.sidecars = kwargs.get('sidecars', True)
         self.sidecar_containers = kwargs.get('sidecar_containers', []) if self.sidecars else []
         self.kwargs = kwargs
@@ -279,39 +299,39 @@ class ContainerComponent(pulumi.ComponentResource):
             tags=self.tags,
             opts=pulumi.ResourceOptions(parent=self),
         )
+        execution_policy = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Action": [
+                        "ecs:*",
+                        "ecr:GetAuthorizationToken",
+                        "ecr:BatchCheckLayerAvailability",
+                        "ecr:GetDownloadUrlForLayer",
+                        "ecr:BatchGetImage",
+                        "ecr:GetRepositoryPolicy",
+                        "ecr:DescribeRepositories",
+                        "ecr:ListImages",
+                        "ecr:DescribeImages",
+                        "ecr:InitiateLayerUpload",
+                        "ecr:UploadLayerPart",
+                        "ecr:CompleteLayerUpload",
+                        "ecr:PutImage",
+                        "logs:CreateLogStream",
+                        "logs:PutLogEvents",
+                        "secretsmanager:GetSecretValue",
+                    ],
+                    "Effect": "Allow",
+                    "Resource": "*",
+                }
+            ],
+        }
         self.execution_policy = aws.iam.RolePolicy(
             f"{self.namespace}-execution-policy",
             name=f"{self.namespace}-execution-policy",
             role=self.execution_role.id,
-            policy=json.dumps(
-                {
-                    "Version": "2012-10-17",
-                    "Statement": [
-                        {
-                            "Action": [
-                                "ecs:*",
-                                "ecr:GetAuthorizationToken",
-                                "ecr:BatchCheckLayerAvailability",
-                                "ecr:GetDownloadUrlForLayer",
-                                "ecr:BatchGetImage",
-                                "ecr:GetRepositoryPolicy",
-                                "ecr:DescribeRepositories",
-                                "ecr:ListImages",
-                                "ecr:DescribeImages",
-                                "ecr:InitiateLayerUpload",
-                                "ecr:UploadLayerPart",
-                                "ecr:CompleteLayerUpload",
-                                "ecr:PutImage",
-                                "logs:CreateLogStream",
-                                "logs:PutLogEvents",
-                                "secretsmanager:GetSecretValue",
-                            ],
-                            "Effect": "Allow",
-                            "Resource": "*",
-                        }
-                    ],
-                }
-            ),
+            policy=(self._scoped_execution_policy(execution_policy) if self.scope_secret_access
+                    else json.dumps(execution_policy)),
             opts=pulumi.ResourceOptions(parent=self),
         )
         self.task_role = aws.iam.Role(
@@ -551,6 +571,29 @@ class ContainerComponent(pulumi.ComponentResource):
             'toPort': self.container_port,
             'securityGroups': [self.alb.security_group.id],
         }]
+
+    def _scoped_execution_policy(self, execution_policy):
+        """The execution policy with GetSecretValue limited to the secrets this task's containers name."""
+        value_froms = [Output.from_input(self.secrets or [])]
+        for sidecar in self.sidecar_containers:
+            value_froms.append(Output.from_input(getattr(sidecar, 'secrets', None) or []))
+
+        def build(secret_lists):
+            secret_arns = sorted({secret_arn_from_value_from(value_from_of(secret))
+                                  for secrets in secret_lists for secret in secrets})
+            statement = {**execution_policy["Statement"][0]}
+            statement["Action"] = [action for action in statement["Action"]
+                                   if action != "secretsmanager:GetSecretValue"]
+            statements = [statement]
+            if secret_arns:
+                statements.append({
+                    "Action": "secretsmanager:GetSecretValue",
+                    "Effect": "Allow",
+                    "Resource": secret_arns,
+                })
+            return json.dumps({**execution_policy, "Statement": statements})
+
+        return Output.all(*value_froms).apply(build)
 
     def add_datadog(self):
         if any(getattr(sidecar, 'name', None) == datadog.AGENT_CONTAINER_NAME for sidecar in self.sidecar_containers):

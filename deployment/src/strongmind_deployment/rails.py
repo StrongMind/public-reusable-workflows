@@ -63,6 +63,14 @@ class RailsComponent(pulumi.ComponentResource):
                                       valueFrom pins the secret version, so a new password deploys new tasks.
                                       Earlier task definition revisions keep the plaintext password; rotate it
                                       after opting in on an existing stack.
+        :key secret_entries: Optional dictionary of environment variable name to the Secrets Manager entry it comes
+                             from, as {"arn": <full secret ARN>, "key": <JSON key in the secret>}. Leave out "key"
+                             to pass the whole secret value. When set, the containers get these instead of every key
+                             in the {namespace}-secrets entry, and each execution role may read only the secrets its
+                             task definition names (see ContainerComponent's scope_secret_access). An empty dictionary
+                             means no app secrets. The {namespace}-secrets entry is still created and kept, so
+                             nothing is deleted when a stack opts in. Defaults to None (every key in
+                             {namespace}-secrets, execution roles may read any secret).
         :key storage: Whether to create an S3 bucket for the Rails application. Defaults to False.
         :key storage_private: Sets the bucket to public when false. Defaults to True.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
@@ -144,6 +152,8 @@ class RailsComponent(pulumi.ComponentResource):
         if self.kwargs.get('allow_db_from_web_and_worker') and self.kwargs.get('use_nat_gateway'):
             raise ValueError("allow_db_from_web_and_worker needs each service's own security group, "
                              "and services behind use_nat_gateway don't have one")
+        if self.kwargs.get('secret_entries') is not None:
+            self.kwargs['scope_secret_access'] = True
         self.worker_log_metric_filters = self.kwargs.get('worker_log_metric_filters', [])
         self.snapshot_identifier = self.kwargs.get('snapshot_identifier', None)
         self.kms_key_id = self.kwargs.get('kms_key_id', None)
@@ -459,9 +469,23 @@ class RailsComponent(pulumi.ComponentResource):
         )
 
     def container_secrets(self):
+        if self.kwargs.get('secret_entries') is not None:
+            return self.secret_entries_secrets()
         if not self.kwargs.get('db_password_from_secret'):
             return self.secret.get_secrets()
         return Output.all(self.secret.get_secrets_output(),
+                          self.db_password_secret.arn,
+                          self.db_password_secret_version.version_id).apply(with_db_password_secrets)
+
+    def secret_entries_secrets(self):
+        app_secrets = Output.from_input([
+            {"name": name, "valueFrom": Output.concat(entry["arn"], f":{entry['key']}::") if entry.get("key")
+             else entry["arn"]}
+            for name, entry in self.kwargs['secret_entries'].items()
+        ])
+        if not self.kwargs.get('db_password_from_secret'):
+            return app_secrets
+        return Output.all(app_secrets,
                           self.db_password_secret.arn,
                           self.db_password_secret_version.version_id).apply(with_db_password_secrets)
 
