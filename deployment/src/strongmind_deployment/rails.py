@@ -68,7 +68,8 @@ class RailsComponent(pulumi.ComponentResource):
                              to pass the whole secret value. When set, the containers get these instead of every key
                              in the {namespace}-secrets entry, and each execution role may read only the secrets its
                              task definition names (see ContainerComponent's scope_secret_access). An empty dictionary
-                             means no app secrets. The {namespace}-secrets entry is still created and kept, so
+                             means no app secrets. Names may not repeat RAILS_MASTER_KEY, DB_PASSWORD, DB_PASS
+                             or an env_vars key. The {namespace}-secrets entry is still created and kept, so
                              nothing is deleted when a stack opts in. Defaults to None (every key in
                              {namespace}-secrets, execution roles may read any secret).
         :key storage: Whether to create an S3 bucket for the Rails application. Defaults to False.
@@ -153,6 +154,10 @@ class RailsComponent(pulumi.ComponentResource):
             raise ValueError("allow_db_from_web_and_worker needs each service's own security group, "
                              "and services behind use_nat_gateway don't have one")
         if self.kwargs.get('secret_entries') is not None:
+            clashing = sorted(set(self.kwargs['secret_entries'])
+                              & ({'RAILS_MASTER_KEY', 'DB_PASSWORD', 'DB_PASS'} | set(self.kwargs.get('env_vars') or {})))
+            if clashing:
+                raise ValueError(f"secret_entries names already set as environment variables: {', '.join(clashing)}")
             self.kwargs['scope_secret_access'] = True
         self.worker_log_metric_filters = self.kwargs.get('worker_log_metric_filters', [])
         self.snapshot_identifier = self.kwargs.get('snapshot_identifier', None)

@@ -32,6 +32,25 @@ def describe_container():
 
                 return pulumi.Output.all(sut.fargate_service.task_definition_args).apply(check_task_definition)
 
+        def describe_with_scoped_secret_access_and_secrets_not_yet_known():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                async def get_secrets():
+                    return None
+
+                component_kwargs['secrets'] = get_secrets()
+                component_kwargs['scope_secret_access'] = True
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_grants_no_secret_instead_of_failing(sut):
+                def check(policy):
+                    statements = json.loads(policy)["Statement"]
+                    assert len(statements) == 1
+                    assert "secretsmanager:GetSecretValue" not in statements[0]["Action"]
+
+                return sut.execution_policy.policy.apply(check)
+
         @pulumi.runtime.test
         def it_creates_an_ecs_cluster(sut):
             assert sut.ecs_cluster
@@ -1625,6 +1644,8 @@ def describe_secret_arn_from_value_from():
         for value_from in ["example/stage/api",
                            "arn:aws:ssm:us-west-2:123456789012:parameter/example",
                            "arn:aws:secretsmanager:us-west-2:123456789012:secret/example",
+                           "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/stage/api",
+                           "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/stage/api:API_TOKEN::",
                            None]:
             with pytest.raises(ValueError):
                 secret_arn_from_value_from(value_from)
@@ -1635,3 +1656,4 @@ def describe_value_from_of():
         from strongmind_deployment.container import value_from_of
         assert value_from_of({"name": "A", "valueFrom": "x"}) == "x"
         assert value_from_of(awsx.ecs.TaskDefinitionSecretArgs(name="A", value_from="y")) == "y"
+

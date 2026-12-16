@@ -54,15 +54,11 @@ def describe_an_execution_resource_provider():
                 "startedBy": "rails-component"
             }
         )
-        stubber.add_response('describe_tasks', {"tasks":
-            [{
-                "lastStatus": "STOPPED",
-                "containers": [{
-                    "exitCode": container_exit_code,
-                }]
-            }]
-        }
-                             )
+        stopped_task = {"lastStatus": "STOPPED", "containers": [{"exitCode": container_exit_code}]}
+        if container_exit_code is None:
+            stopped_task = {"lastStatus": "STOPPED", "containers": [{}],
+                            "stoppedReason": "ResourceInitializationError: unable to pull secrets"}
+        stubber.add_response('describe_tasks', {"tasks": [stopped_task]})
         stubber.activate()
         yield ecs_client
         stubber.deactivate()
@@ -95,6 +91,15 @@ def describe_an_execution_resource_provider():
                 with pytest.raises(Exception):
                     sut.create({"cluster": "test_ecs_cluster", "family": "family", "subnets": ["subnets"],
                                 "security_groups": ["security_groups"]})
+
+        def describe_when_the_task_stops_before_the_container_runs():
+            @pytest.fixture
+            def container_exit_code():
+                return None
+
+            def it_raises_with_the_stopped_reason(sut, inputs):
+                with pytest.raises(Exception, match="ResourceInitializationError"):
+                    sut.create({**vars(inputs)})
 
     def describe_when_updating():
         @pytest.fixture

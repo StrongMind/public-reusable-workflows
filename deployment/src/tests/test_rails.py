@@ -460,7 +460,30 @@ def describe_a_pulumi_rails_component():
             component_kwargs['need_worker'] = True
             return component_kwargs
 
+        @pytest.fixture
+        def service_dependencies(monkeypatch):
+            from strongmind_deployment import container
+            recorded = {}
+            fargate_service = container.awsx.ecs.FargateService
+
+            def recording(resource_name, *args, opts=None, **kwargs):
+                recorded[resource_name] = list(opts.depends_on or [])
+                return fargate_service(resource_name, *args, opts=opts, **kwargs)
+
+            monkeypatch.setattr(container.awsx.ecs, "FargateService", recording)
+            return recorded
+
+        @pytest.fixture
+        def sut(service_dependencies, sut):
+            return sut
+
         def describe_by_default():
+            @pulumi.runtime.test
+            def it_does_not_order_the_services_after_the_execution_policy(sut, service_dependencies):
+                assert service_dependencies
+                for container in [sut.web_container, sut.worker_container]:
+                    assert container.execution_policy not in sum(service_dependencies.values(), [])
+
             @pulumi.runtime.test
             def it_lets_every_execution_role_read_any_secret(sut, default_execution_policy):
                 def check(policies):
@@ -526,6 +549,21 @@ def describe_a_pulumi_rails_component():
                 return pulumi.Output.all(sut.migration_container.secrets,
                                          sut.web_container.secrets,
                                          sut.worker_container.secrets).apply(check)
+
+            @pulumi.runtime.test
+            def it_starts_each_service_after_its_scoped_execution_policy(sut, service_dependencies):
+                dependencies = sum(service_dependencies.values(), [])
+                assert sut.web_container.execution_policy in dependencies
+                assert sut.worker_container.execution_policy in dependencies
+
+            def describe_with_a_name_the_component_already_sets():
+                @pytest.mark.parametrize("name", ["RAILS_MASTER_KEY", "DB_PASSWORD", "DB_PASS", "MY_SETTING"])
+                def it_refuses_it(name, pulumi_set_mocks, component_kwargs, api_secret_arn):
+                    import strongmind_deployment.rails
+                    component_kwargs['env_vars'] = {'MY_SETTING': 'x'}
+                    component_kwargs['secret_entries'] = {name: {"arn": api_secret_arn, "key": name}}
+                    with pytest.raises(ValueError, match=name):
+                        strongmind_deployment.rails.RailsComponent("rails", **component_kwargs)
 
             @pulumi.runtime.test
             def it_still_creates_the_bundled_secret(sut, namespace):

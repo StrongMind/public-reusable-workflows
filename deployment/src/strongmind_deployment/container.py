@@ -40,6 +40,9 @@ def secret_arn_from_value_from(value_from):
     parts = (value_from or '').split(':')
     if len(parts) < 7 or parts[0] != 'arn' or parts[2] != 'secretsmanager' or parts[5] != 'secret':
         raise ValueError(f"scope_secret_access needs a full Secrets Manager ARN in each valueFrom, got {value_from!r}")
+    if not re.search(r'-[A-Za-z0-9]{6}$', parts[6]):
+        raise ValueError("scope_secret_access needs the full secret ARN, ending in the 6-character suffix "
+                         f"Secrets Manager adds to the name (for example get_secret_output(...).arn), got {value_from!r}")
     return ':'.join(parts[:7])
 
 
@@ -150,6 +153,9 @@ class ContainerComponent(pulumi.ComponentResource):
         self.env_vars = kwargs.get('env_vars', {})
         self.secrets = kwargs.get('secrets', [])
         self.scope_secret_access = kwargs.get('scope_secret_access', False)
+        if self.scope_secret_access:
+            # Read by both the task definition and the policy; an Output can be read twice, a coroutine cannot.
+            self.secrets = Output.from_input(self.secrets).apply(lambda secrets: secrets or [])
         self.sidecars = kwargs.get('sidecars', True)
         self.sidecar_containers = kwargs.get('sidecar_containers', []) if self.sidecars else []
         self.kwargs = kwargs
@@ -477,6 +483,8 @@ class ContainerComponent(pulumi.ComponentResource):
         
         # Build dependencies list including sidecar log groups
         service_dependencies = [self.logs] + self.sidecar_log_groups
+        if self.scope_secret_access:
+            service_dependencies.append(self.execution_policy)
         fargate_service_name = qualify_component_name(f'{service_name}', self.kwargs)
         fargate_service_opts = dict(parent=self, ignore_changes=["desired_count"], depends_on=service_dependencies)
         self.fargate_service_transforms = []
@@ -580,7 +588,7 @@ class ContainerComponent(pulumi.ComponentResource):
 
         def build(secret_lists):
             secret_arns = sorted({secret_arn_from_value_from(value_from_of(secret))
-                                  for secrets in secret_lists for secret in secrets})
+                                  for secrets in secret_lists for secret in (secrets or [])})
             statement = {**execution_policy["Statement"][0]}
             statement["Action"] = [action for action in statement["Action"]
                                    if action != "secretsmanager:GetSecretValue"]
