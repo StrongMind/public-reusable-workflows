@@ -10,7 +10,7 @@ from pulumi import export, Output
 import boto3
 from botocore.exceptions import ClientError
 
-from strongmind_deployment import operations
+from strongmind_deployment import datadog, operations
 from strongmind_deployment.container import ContainerComponent
 from strongmind_deployment.execution import ExecutionComponent, ExecutionResourceInputs
 from strongmind_deployment.redis import RedisComponent, QueueComponent, CacheComponent
@@ -72,6 +72,14 @@ class RailsComponent(pulumi.ComponentResource):
                              or an env_vars key. The {namespace}-secrets entry is still created and kept, so
                              nothing is deleted when a stack opts in. Defaults to None (every key in
                              {namespace}-secrets, execution roles may read any secret).
+        :key scope_secret_access: With secret_entries set, whether each execution role may read only the secrets
+                                  its task definition names. Defaults to True when secret_entries is set. The
+                                  policy is narrowed in place, so once it is on, earlier task definition revisions
+                                  can no longer start tasks that read other secrets. Opt in an existing stack in
+                                  two deploys: first add secret_entries with scope_secret_access=False and wait
+                                  until the services are steady, then remove scope_secret_access=False. After
+                                  scoping is on, roll back through Pulumi (deploy the earlier code), not by pointing
+                                  a service at an older task definition revision.
         :key storage: Whether to create an S3 bucket for the Rails application. Defaults to False.
         :key storage_private: Sets the bucket to public when false. Defaults to True.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
@@ -158,7 +166,7 @@ class RailsComponent(pulumi.ComponentResource):
                               & ({'RAILS_MASTER_KEY', 'DB_PASSWORD', 'DB_PASS'} | set(self.kwargs.get('env_vars') or {})))
             if clashing:
                 raise ValueError(f"secret_entries names already set as environment variables: {', '.join(clashing)}")
-            self.kwargs['scope_secret_access'] = True
+            self.kwargs.setdefault('scope_secret_access', True)
         self.worker_log_metric_filters = self.kwargs.get('worker_log_metric_filters', [])
         self.snapshot_identifier = self.kwargs.get('snapshot_identifier', None)
         self.kms_key_id = self.kwargs.get('kms_key_id', None)
@@ -365,6 +373,8 @@ class RailsComponent(pulumi.ComponentResource):
         self.kwargs['autoscale'] = False
         self.kwargs['worker_autoscale'] = False
 
+        self.check_secret_entry_names()
+
         # Sidecars stay off: the execution provider reads the first container's exit code.
         self.migration_container = ContainerComponent(
             qualify_component_name("migration", self.kwargs),
@@ -472,6 +482,16 @@ class RailsComponent(pulumi.ComponentResource):
             secret_string=self.db_password.result,
             opts=pulumi.ResourceOptions(parent=self.db_password_secret)
         )
+
+    def check_secret_entry_names(self):
+        if self.kwargs.get('secret_entries') is None:
+            return
+        set_names = set(self.kwargs['env_vars']) | {'PROCESS_TYPE'}
+        if self.kwargs.get('datadog'):
+            set_names |= set(datadog.otel_env_vars('', '', ':', '/up'))
+        clashing = sorted(set(self.kwargs['secret_entries']) & set_names)
+        if clashing:
+            raise ValueError(f"secret_entries names already set as environment variables: {', '.join(clashing)}")
 
     def container_secrets(self):
         if self.kwargs.get('secret_entries') is not None:

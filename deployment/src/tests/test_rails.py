@@ -565,6 +565,98 @@ def describe_a_pulumi_rails_component():
                     with pytest.raises(ValueError, match=name):
                         strongmind_deployment.rails.RailsComponent("rails", **component_kwargs)
 
+                @pytest.mark.parametrize("name", ["DB_HOST", "RAILS_ENV", "NAMESPACE", "PROCESS_TYPE"])
+                def it_refuses_names_added_while_building_the_containers(name, pulumi_set_mocks, component_kwargs,
+                                                                         api_secret_arn):
+                    import strongmind_deployment.rails
+                    component_kwargs['secret_entries'] = {name: {"arn": api_secret_arn, "key": name}}
+                    with pytest.raises(ValueError, match=name):
+                        strongmind_deployment.rails.RailsComponent("rails", **component_kwargs)
+
+            @pulumi.runtime.test
+            def it_scopes_secret_access_by_default(sut):
+                for container in [sut.migration_container, sut.web_container, sut.worker_container]:
+                    assert container.scope_secret_access
+
+            def describe_with_scoping_off():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['scope_secret_access'] = False
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_still_passes_only_the_entries(sut, expected_secrets):
+                    def check(containers_secrets):
+                        for secrets in containers_secrets:
+                            assert secrets == expected_secrets
+
+                    return pulumi.Output.all(sut.migration_container.secrets,
+                                             sut.web_container.secrets,
+                                             sut.worker_container.secrets).apply(check)
+
+                @pulumi.runtime.test
+                def it_keeps_the_unscoped_execution_policy(sut, default_execution_policy):
+                    def check(policies):
+                        for policy in policies:
+                            assert policy == default_execution_policy
+
+                    return pulumi.Output.all(sut.migration_container.execution_policy.policy,
+                                             sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
+                @pulumi.runtime.test
+                def it_does_not_order_the_services_after_the_execution_policy(sut, service_dependencies):
+                    for container in [sut.web_container, sut.worker_container]:
+                        assert container.execution_policy not in sum(service_dependencies.values(), [])
+
+            def describe_with_sidecar_secrets_outside_secrets():
+                @pytest.fixture
+                def registry_secret_arn():
+                    return "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/registry-MnOpQr"
+
+                @pytest.fixture
+                def log_secret_arn():
+                    return "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/log-token-StUvWx"
+
+                @pytest.fixture
+                def component_kwargs(component_kwargs, registry_secret_arn, log_secret_arn):
+                    component_kwargs['sidecar_containers'] = [
+                        awsx.ecs.TaskDefinitionContainerDefinitionArgs(
+                            name="private-sidecar",
+                            image="registry.example.com/sidecar:1",
+                            repository_credentials=awsx.ecs.TaskDefinitionRepositoryCredentialsArgs(
+                                credentials_parameter=registry_secret_arn),
+                        ),
+                        awsx.ecs.TaskDefinitionContainerDefinitionArgs(
+                            name="log-sidecar",
+                            image="example/log-sidecar:1",
+                            log_configuration=awsx.ecs.TaskDefinitionLogConfigurationArgs(
+                                log_driver="splunk",
+                                secret_options=[awsx.ecs.TaskDefinitionSecretArgs(
+                                    name="splunk-token", value_from=f"{log_secret_arn}:token::")],
+                            ),
+                        ),
+                    ]
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_lets_the_web_and_worker_roles_read_the_registry_credentials(sut, registry_secret_arn):
+                    def check(policies):
+                        for policy in policies:
+                            assert registry_secret_arn in json.loads(policy)["Statement"][1]["Resource"]
+
+                    return pulumi.Output.all(sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
+                @pulumi.runtime.test
+                def it_lets_the_web_and_worker_roles_read_the_log_secret_options(sut, log_secret_arn):
+                    def check(policies):
+                        for policy in policies:
+                            assert log_secret_arn in json.loads(policy)["Statement"][1]["Resource"]
+
+                    return pulumi.Output.all(sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
             @pulumi.runtime.test
             def it_still_creates_the_bundled_secret(sut, namespace):
                 return assert_output_equals(sut.secret.sm_secret.name, f"{namespace}-secrets")

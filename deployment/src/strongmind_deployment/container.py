@@ -28,11 +28,16 @@ class Ingress(str, Enum):
     RESTRICTED = "restricted"
 
 
+def field_of(value, camel_name, snake_name):
+    """A field of a container definition part given as a dict or as an awsx Args object."""
+    if isinstance(value, dict):
+        return value.get(camel_name, value.get(snake_name))
+    return getattr(value, snake_name, None)
+
+
 def value_from_of(secret):
     """valueFrom of a container secret given as a dict or as TaskDefinitionSecretArgs."""
-    if isinstance(secret, dict):
-        return secret.get('valueFrom', secret.get('value_from'))
-    return getattr(secret, 'value_from', None)
+    return field_of(secret, 'valueFrom', 'value_from')
 
 
 def secret_arn_from_value_from(value_from):
@@ -66,7 +71,8 @@ class ContainerComponent(pulumi.ComponentResource):
         - name: The name of the secret.
         - value_from: The ARN of the secret.
         :key scope_secret_access: Whether the execution role may read only the Secrets Manager secrets named in
-                                  `secrets` and in the sidecars' secrets, instead of every secret in the account.
+                                  `secrets` and in each sidecar's `secrets`, `repository_credentials` and
+                                  `log_configuration` secret options, instead of every secret in the account.
                                   Each valueFrom must then be a full Secrets Manager ARN, optionally followed by
                                   `:<json-key>:<version-stage>:<version-id>`. Defaults to False.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
@@ -585,6 +591,13 @@ class ContainerComponent(pulumi.ComponentResource):
         value_froms = [Output.from_input(self.secrets or [])]
         for sidecar in self.sidecar_containers:
             value_froms.append(Output.from_input(getattr(sidecar, 'secrets', None) or []))
+            value_froms.append(Output.from_input(getattr(sidecar, 'repository_credentials', None))
+                               .apply(lambda credentials: [{'valueFrom': field_of(credentials, 'credentialsParameter',
+                                                                                  'credentials_parameter')}]
+                                      if credentials else []))
+            value_froms.append(Output.from_input(getattr(sidecar, 'log_configuration', None))
+                               .apply(lambda log_config: (field_of(log_config, 'secretOptions', 'secret_options')
+                                                          if log_config else None) or []))
 
         def build(secret_lists):
             secret_arns = sorted({secret_arn_from_value_from(value_from_of(secret))
