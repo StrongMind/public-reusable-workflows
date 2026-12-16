@@ -40,7 +40,7 @@ on:
       postgres-image:
         description: "Postgres service image for sharded runs"
         required: false
-        default: "postgres:latest"
+        default: "mirror.gcr.io/library/postgres:latest"  # TEMPORARY (runner-images#15549), revert to postgres:latest
         type: string
 
 jobs:
@@ -150,7 +150,8 @@ jobs:
         folder: ${{fromJson(needs.list-folders.outputs.matrix)}}
     services:
       postgres:
-        image: postgres:latest
+        # TEMPORARY (runner-images#15549): Docker Hub mirror while Docker Hub rejects runner logins. Revert once fixed.
+        image: mirror.gcr.io/library/postgres:latest
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -297,7 +298,8 @@ jobs:
     if: ${{ inputs.run-job-per-folder == false && inputs.shard-count == 0 }}
     services:
       postgres:
-        image: postgres:latest
+        # TEMPORARY (runner-images#15549): Docker Hub mirror while Docker Hub rejects runner logins. Revert once fixed.
+        image: mirror.gcr.io/library/postgres:latest
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres

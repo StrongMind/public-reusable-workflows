@@ -110,7 +110,8 @@ jobs:
       id-token: write
     services:
       postgres:
-        image: postgres
+        # TEMPORARY (runner-images#15549): Docker Hub mirror while Docker Hub rejects runner logins. Revert once fixed.
+        image: mirror.gcr.io/library/postgres
         env:
           POSTGRES_DB: app
           POSTGRES_USER: postgres
@@ -132,6 +133,13 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          # TEMPORARY (runner-images#15549): Docker Hub is rejecting GitHub-hosted runners' login.
+          # Pull BuildKit and Dockerfile base images from Google's Docker Hub mirror. Revert once fixed.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Cache Docker layers
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
