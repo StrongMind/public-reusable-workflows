@@ -214,6 +214,20 @@ def describe_association_config():
             "request_bodies": [{"cloudfronts": [{"default_size_inspection_limit": "KB_64"}]}]}
 
 
+def describe_data_protection_config():
+    def it_protects_the_body_and_every_redacted_header_in_match_details():
+        protections = edge_waf.data_protection_config()["data_protections"]
+        assert all(p["action"] == "SUBSTITUTION" for p in protections)
+        assert not any(p.get("exclude_rule_match_details") for p in protections)
+        fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
+        assert "BODY" in fields
+        assert set(fields["SINGLE_HEADER"]) == set(edge_waf.SECRET_HEADERS)
+
+    def it_leaves_the_query_string_logged():
+        protections = edge_waf.data_protection_config()["data_protections"]
+        assert {p["field"]["field_type"] for p in protections} == {"BODY", "SINGLE_HEADER"}
+
+
 def describe_logging_filter():
     def it_logs_everything_in_count_mode():
         assert edge_waf.logging_filter(settings(waf_mode="count")) is None
@@ -243,6 +257,15 @@ def describe_log_group_name():
     def it_matches_the_shared_resource_policy_patterns():
         assert edge_waf.log_group_name("central", "cloudfront") == "aws-waf-logs-central-edge"
         assert edge_waf.log_group_name("di-data-pipeline-api", "alb") == "aws-waf-logs-di-data-pipeline-api-alb"
+
+
+def as_plain(value):
+    # Outputs come back with tuples and Pulumi's own dict and list types.
+    return json.loads(json.dumps(value, default=list))
+
+
+def assert_none(value):
+    assert value is None
 
 
 def assert_all_us_east_1(regions):
@@ -295,6 +318,18 @@ def describe_container_with_waf():
                 lambda regions: assert_all_us_east_1(regions))
 
         @pulumi.runtime.test
+        def it_keeps_matched_secrets_out_of_the_log(sut):
+            def check(config):
+                assert as_plain(config) == edge_waf.data_protection_config()
+            return sut.edge_waf.web_acl.data_protection_config.apply(check)
+
+        @pulumi.runtime.test
+        def it_redacts_the_same_headers_it_protects(sut):
+            def check(fields):
+                assert sorted(f["single_header"]["name"] for f in fields) == sorted(edge_waf.SECRET_HEADERS)
+            return sut.edge_waf.logging.redacted_fields.apply(check)
+
+        @pulumi.runtime.test
         def it_samples_no_requests(sut):
             def check(config):
                 assert config["sampled_requests_enabled"] is False
@@ -316,6 +351,25 @@ def describe_container_with_waf():
         @pulumi.runtime.test
         def it_associates_the_acl_with_the_load_balancer(sut):
             return assert_outputs_equal(sut.edge_waf.association.resource_arn, sut.load_balancer.arn)
+
+        @pulumi.runtime.test
+        def it_keeps_matched_secrets_out_of_the_log(sut):
+            def check(config):
+                assert as_plain(config) == edge_waf.data_protection_config()
+            return sut.edge_waf.web_acl.data_protection_config.apply(check)
+
+        def it_warns_and_omits_data_protection_on_an_older_pulumi_aws(pulumi_set_mocks, component_kwargs, monkeypatch):
+            from strongmind_deployment.container import ContainerComponent
+            warnings = []
+            monkeypatch.setattr(edge_waf, "_web_acl_supports_data_protection", lambda: False)
+            monkeypatch.setattr(edge_waf.pulumi.log, "warn", lambda msg, *a, **k: warnings.append(msg))
+            sut = ContainerComponent("container", **component_kwargs)
+            assert any("pulumi-aws 6.81.0" in w for w in warnings)
+
+            @pulumi.runtime.test
+            def check():
+                return sut.edge_waf.web_acl.data_protection_config.apply(lambda c: assert_none(c))
+            return check()
 
         def it_refuses_an_alb_behind_cloudfront_dns(pulumi_set_mocks, component_kwargs):
             from strongmind_deployment.container import ContainerComponent

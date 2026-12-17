@@ -28,6 +28,14 @@ the same name, else the default.
                              pulumi-aws 6+ in the app.
   waf_log_retention_days     default 365.
 
+Log data protection: redacted_fields keeps the listed headers out of the log's request
+headers, but not out of ruleMatchDetails, where SQL injection and XSS rules record the text
+they matched, counted or not. On pulumi-aws 6.81.0 or later the web ACL also gets data
+protection, which replaces the body and those headers' values with REDACTED in match
+details. The query string is left alone: protecting it would blank every logged query
+argument, which the count window needs. An app whose secrets travel in the query string
+adds that itself. On older pulumi-aws the preview warns and the ACL has no data protection.
+
 Why these defaults (DEVOPS-16642):
   * SizeRestrictions_BODY, NoUserAgent_HEADER and CrossSiteScripting_BODY are the managed
     rules most likely to match legitimate traffic for these apps: content and event bodies
@@ -392,6 +400,23 @@ def _web_acl_supports_association_config():
     return "association_config" in inspect.signature(aws.wafv2.WebAcl._internal_init).parameters
 
 
+# Header values kept out of the log, both in the request record and in rule match details.
+SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization"]
+
+
+def _web_acl_supports_data_protection():
+    import inspect
+    return "data_protection_config" in inspect.signature(aws.wafv2.WebAcl._internal_init).parameters
+
+
+def data_protection_config():
+    """Web ACL data protection: the body and SECRET_HEADERS read REDACTED in WAF logs."""
+    return {"data_protections": [
+        {"field": {"field_type": "BODY"}, "action": "SUBSTITUTION"},
+        {"field": {"field_type": "SINGLE_HEADER", "field_keys": list(SECRET_HEADERS)}, "action": "SUBSTITUTION"},
+    ]}
+
+
 def association_config(limit):
     """Body bytes CloudFront forwards to WAF. KB_16 is the default and is omitted."""
     if limit == "KB_16":
@@ -473,6 +498,15 @@ class EdgeWaf(pulumi.ComponentResource):
                     "(WebAcl association_config); this stack installs an older pulumi-aws"
                 )
             acl_extra["association_config"] = assoc
+        if _web_acl_supports_data_protection():
+            acl_extra["data_protection_config"] = data_protection_config()
+        else:
+            pulumi.log.warn(
+                f"WAF {namespace}: no log data protection. It needs pulumi-aws 6.81.0 or later; "
+                "until then, text a SQL injection or XSS rule matches in the body or in a "
+                "redacted header can appear in the WAF log's rule match details.",
+                resource=self,
+            )
 
         self.web_acl = aws.wafv2.WebAcl(
             f"{name}-acl",
@@ -505,12 +539,7 @@ class EdgeWaf(pulumi.ComponentResource):
             f"{name}-logging",
             resource_arn=self.web_acl.arn,
             log_destination_configs=[self.log_group.arn],
-            redacted_fields=[
-                {"single_header": {"name": "authorization"}},
-                {"single_header": {"name": "cookie"}},
-                {"single_header": {"name": "x-api-key"}},
-                {"single_header": {"name": "proxy-authorization"}},
-            ],
+            redacted_fields=[{"single_header": {"name": h}} for h in SECRET_HEADERS],
             logging_filter=logging_filter(settings),
             opts=pulumi.ResourceOptions.merge(child, pulumi.ResourceOptions(depends_on=[self.log_group])),
         )
