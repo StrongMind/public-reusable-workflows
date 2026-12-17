@@ -26,7 +26,7 @@ the same name, else the default.
                       this is a public repository.
   waf_body_inspection_limit  KB_16 (default) .. KB_64; CloudFront only; above KB_16 needs
                              pulumi-aws 6+ in the app.
-  waf_log_retention_days     default 90.
+  waf_log_retention_days     default 365.
 
 Why these defaults (DEVOPS-16642):
   * SizeRestrictions_BODY, NoUserAgent_HEADER and CrossSiteScripting_BODY are the managed
@@ -222,7 +222,7 @@ def resolve_settings(kwargs, config=None):
         "rate_limit": int(pick("waf_rate_limit", 10000)),
         "allowlist_cidrs": list(pick("waf_allowlist_cidrs", [], "get_object")),
         "body_inspection_limit": pick("waf_body_inspection_limit", "KB_16"),
-        "log_retention_days": int(pick("waf_log_retention_days", 90)),
+        "log_retention_days": int(pick("waf_log_retention_days", 365)),
     }
     validate_settings(settings)
     return settings

@@ -138,7 +138,7 @@ class BatchComponent(pulumi.ComponentResource):
         self.logGroup = aws.cloudwatch.LogGroup(
             f"{self.project_stack}-log-group",
             name=f"/aws/batch/{self.project_stack}-job",
-            retention_in_days=90,
+            retention_in_days=365,
             tags=tags
         )
 
