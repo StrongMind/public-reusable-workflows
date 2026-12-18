@@ -228,7 +228,11 @@ def describe_data_protection_config():
         fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
         assert set(fields) == {"BODY", "SINGLE_HEADER", "SINGLE_QUERY_ARGUMENT"}
         assert set(fields["SINGLE_QUERY_ARGUMENT"]) == set(edge_waf.SECRET_QUERY_ARGUMENTS)
-        assert {"code", "state", "code_verifier", "access_token", "id_token"} <= set(edge_waf.SECRET_QUERY_ARGUMENTS)
+        assert {"code", "state", "code_verifier", "access_token", "id_token", "SAMLResponse", "RelayState",
+                "reset_password_token", "confirmation_token"} <= set(edge_waf.SECRET_QUERY_ARGUMENTS)
+
+    def it_protects_the_referer_which_carries_token_links():
+        assert "referer" in edge_waf.SECRET_HEADERS
 
     def it_stays_within_the_aws_key_limits():
         for p in edge_waf.data_protection_config()["data_protections"]:

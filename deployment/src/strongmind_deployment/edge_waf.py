@@ -32,9 +32,13 @@ Log data protection: redacted_fields keeps the listed headers out of the log's r
 headers, but not out of ruleMatchDetails, where SQL injection and XSS rules record the text
 they matched, counted or not. On pulumi-aws 6.81.0 or later the web ACL also gets data
 protection, which replaces the body, those headers' values and the values of
-SECRET_QUERY_ARGUMENTS (OAuth codes and state, PKCE verifiers, tokens) with REDACTED, in the
-log and in request samples. The rest of the query string stays, because the count window
-needs it. On older pulumi-aws the preview warns and the ACL has no data protection.
+SECRET_QUERY_ARGUMENTS (OAuth codes and state, PKCE verifiers, SAML messages, Devise token
+links) with REDACTED, in the log and in request samples. The request record keeps the other
+query arguments, because the count window needs them. Rule match details do not: AWS
+substitutes the whole query string there once any single argument is protected, so a SQL
+injection or XSS match in the query string shows no matched text. ExcludeRuleMatchDetails
+would bring that back, secrets included, so it stays off. On older pulumi-aws the preview
+warns and the ACL has no data protection.
 No managed group samples requests: samples keep every header, unredacted, for 3 hours.
 
 Why these defaults (DEVOPS-16642):
@@ -404,14 +408,23 @@ def _web_acl_supports_association_config():
 
 
 # Header values kept out of the log, both in the request record and in rule match details.
-SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization"]
+# referer: a page opened from a token link (a Devise reset or confirmation email) sends its
+# full URL, token included, on the requests it makes next.
+SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization", "referer"]
 
 # Query arguments that carry sign-in or session secrets (OAuth codes and state, PKCE
 # verifiers, tokens). Data protection replaces only their values, so the rest of the query
 # string stays in the log for reading attacks.
 SECRET_QUERY_ARGUMENTS = [
-    "code", "state", "code_verifier", "token", "access_token", "id_token", "refresh_token",
-    "client_secret", "password", "api_key", "key", "signature", "sig", "jwt", "session",
+    # OAuth 2.0 and OpenID Connect
+    "code", "state", "code_verifier", "token", "access_token", "id_token", "id_token_hint",
+    "refresh_token", "client_secret", "client_assertion",
+    # SAML redirect binding
+    "SAMLRequest", "SAMLResponse", "RelayState",
+    # Devise token links
+    "reset_password_token", "confirmation_token", "unlock_token", "invitation_token",
+    # Generic credentials and signed links
+    "password", "secret", "api_key", "key", "signature", "sig", "jwt", "session",
 ]
 
 
@@ -517,8 +530,10 @@ class EdgeWaf(pulumi.ComponentResource):
         else:
             pulumi.log.warn(
                 f"WAF {namespace}: no log data protection. It needs pulumi-aws 6.81.0 or later; "
-                "until then, text a SQL injection or XSS rule matches in the body or in a "
-                "redacted header can appear in the WAF log's rule match details.",
+                "until then, sign-in and token query arguments (OAuth codes, PKCE verifiers, "
+                "reset tokens) are logged in full, and text a SQL injection or XSS rule "
+                "matches in the body or in a redacted header can appear in the WAF log's "
+                "rule match details.",
                 resource=self,
             )
 
