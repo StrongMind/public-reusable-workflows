@@ -223,9 +223,25 @@ def describe_data_protection_config():
         assert "BODY" in fields
         assert set(fields["SINGLE_HEADER"]) == set(edge_waf.SECRET_HEADERS)
 
-    def it_leaves_the_query_string_logged():
+    def it_protects_only_the_secret_query_arguments():
         protections = edge_waf.data_protection_config()["data_protections"]
-        assert {p["field"]["field_type"] for p in protections} == {"BODY", "SINGLE_HEADER"}
+        fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
+        assert set(fields) == {"BODY", "SINGLE_HEADER", "SINGLE_QUERY_ARGUMENT"}
+        assert set(fields["SINGLE_QUERY_ARGUMENT"]) == set(edge_waf.SECRET_QUERY_ARGUMENTS)
+        assert {"code", "state", "code_verifier", "access_token", "id_token"} <= set(edge_waf.SECRET_QUERY_ARGUMENTS)
+
+    def it_stays_within_the_aws_key_limits():
+        for p in edge_waf.data_protection_config()["data_protections"]:
+            keys = p["field"].get("field_keys")
+            if keys is not None:
+                assert 1 <= len(keys) <= 100
+                assert all(1 <= len(k) <= 64 and k.strip() for k in keys)
+
+
+def describe_sampling():
+    def it_samples_no_managed_group():
+        rules = edge_waf.build_rules("app", settings(waf_mode="count"), ALLOWLIST_ARN)
+        assert [r["name"] for r in rules if r["visibility_config"]["sampled_requests_enabled"]] == []
 
 
 def describe_logging_filter():

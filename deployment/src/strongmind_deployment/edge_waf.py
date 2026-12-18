@@ -31,10 +31,11 @@ the same name, else the default.
 Log data protection: redacted_fields keeps the listed headers out of the log's request
 headers, but not out of ruleMatchDetails, where SQL injection and XSS rules record the text
 they matched, counted or not. On pulumi-aws 6.81.0 or later the web ACL also gets data
-protection, which replaces the body and those headers' values with REDACTED in match
-details. The query string is left alone: protecting it would blank every logged query
-argument, which the count window needs. An app whose secrets travel in the query string
-adds that itself. On older pulumi-aws the preview warns and the ACL has no data protection.
+protection, which replaces the body, those headers' values and the values of
+SECRET_QUERY_ARGUMENTS (OAuth codes and state, PKCE verifiers, tokens) with REDACTED, in the
+log and in request samples. The rest of the query string stays, because the count window
+needs it. On older pulumi-aws the preview warns and the ACL has no data protection.
+No managed group samples requests: samples keep every header, unredacted, for 3 hours.
 
 Why these defaults (DEVOPS-16642):
   * SizeRestrictions_BODY, NoUserAgent_HEADER and CrossSiteScripting_BODY are the managed
@@ -82,14 +83,16 @@ MANAGED_GROUPS = [
         "version": None,  # unversioned dynamic list
         "count_overrides": [],
         "allowlist_exempt": True,
-        "sampled": True,
+        # Unsampled: console samples keep headers (cookies, bearer tokens) for 3 hours, with no
+        # redaction, and a signed-in user behind a listed address matches too.
+        "sampled": False,
     },
     {
         "key": "known_bad_inputs",
         "name": "AWSManagedRulesKnownBadInputsRuleSet",
         "version": "Version_1.26",
         "count_overrides": [],
-        "sampled": True,
+        "sampled": False,  # as ip_reputation
     },
     {
         "key": "common",
@@ -403,6 +406,14 @@ def _web_acl_supports_association_config():
 # Header values kept out of the log, both in the request record and in rule match details.
 SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization"]
 
+# Query arguments that carry sign-in or session secrets (OAuth codes and state, PKCE
+# verifiers, tokens). Data protection replaces only their values, so the rest of the query
+# string stays in the log for reading attacks.
+SECRET_QUERY_ARGUMENTS = [
+    "code", "state", "code_verifier", "token", "access_token", "id_token", "refresh_token",
+    "client_secret", "password", "api_key", "key", "signature", "sig", "jwt", "session",
+]
+
 
 def _web_acl_supports_data_protection():
     import inspect
@@ -410,10 +421,13 @@ def _web_acl_supports_data_protection():
 
 
 def data_protection_config():
-    """Web ACL data protection: the body and SECRET_HEADERS read REDACTED in WAF logs."""
+    """Web ACL data protection: the body, SECRET_HEADERS and SECRET_QUERY_ARGUMENTS read REDACTED
+    in WAF logs and request samples."""
     return {"data_protections": [
         {"field": {"field_type": "BODY"}, "action": "SUBSTITUTION"},
         {"field": {"field_type": "SINGLE_HEADER", "field_keys": list(SECRET_HEADERS)}, "action": "SUBSTITUTION"},
+        {"field": {"field_type": "SINGLE_QUERY_ARGUMENT", "field_keys": list(SECRET_QUERY_ARGUMENTS)},
+         "action": "SUBSTITUTION"},
     ]}
 
 
