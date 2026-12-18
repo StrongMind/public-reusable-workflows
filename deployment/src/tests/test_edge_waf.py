@@ -259,6 +259,12 @@ def describe_log_group_name():
         assert edge_waf.log_group_name("di-data-pipeline-api", "alb") == "aws-waf-logs-di-data-pipeline-api-alb"
 
 
+needs_data_protection = pytest.mark.skipif(
+    not edge_waf._web_acl_supports_data_protection(),
+    reason="installed pulumi-aws is older than 6.81.0 (no WebAcl data_protection_config)",
+)
+
+
 def as_plain(value):
     # Outputs come back with tuples and Pulumi's own dict and list types.
     return json.loads(json.dumps(value, default=list))
@@ -317,6 +323,7 @@ def describe_container_with_waf():
             return pulumi.Output.all(*[p.region for p in providers]).apply(
                 lambda regions: assert_all_us_east_1(regions))
 
+        @needs_data_protection
         @pulumi.runtime.test
         def it_keeps_matched_secrets_out_of_the_log(sut):
             def check(config):
@@ -352,6 +359,7 @@ def describe_container_with_waf():
         def it_associates_the_acl_with_the_load_balancer(sut):
             return assert_outputs_equal(sut.edge_waf.association.resource_arn, sut.load_balancer.arn)
 
+        @needs_data_protection
         @pulumi.runtime.test
         def it_keeps_matched_secrets_out_of_the_log(sut):
             def check(config):
@@ -366,10 +374,12 @@ def describe_container_with_waf():
             sut = ContainerComponent("container", **component_kwargs)
             assert any("pulumi-aws 6.81.0" in w for w in warnings)
 
-            @pulumi.runtime.test
-            def check():
-                return sut.edge_waf.web_acl.data_protection_config.apply(lambda c: assert_none(c))
-            return check()
+            # Older pulumi-aws has no such output at all; newer must leave it unset.
+            if hasattr(sut.edge_waf.web_acl, "data_protection_config"):
+                @pulumi.runtime.test
+                def check():
+                    return sut.edge_waf.web_acl.data_protection_config.apply(lambda c: assert_none(c))
+                return check()
 
         def it_refuses_an_alb_behind_cloudfront_dns(pulumi_set_mocks, component_kwargs):
             from strongmind_deployment.container import ContainerComponent
