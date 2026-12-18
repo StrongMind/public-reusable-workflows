@@ -28,6 +28,19 @@ the same name, else the default.
                              pulumi-aws 6+ in the app.
   waf_log_retention_days     default 365.
 
+Log data protection: redacted_fields keeps the listed headers out of the log's request
+headers, but not out of ruleMatchDetails, where SQL injection and XSS rules record the text
+they matched, counted or not. On pulumi-aws 6.81.0 or later the web ACL also gets data
+protection, which replaces the body, those headers' values and the values of
+SECRET_QUERY_ARGUMENTS (OAuth codes and state, PKCE verifiers, SAML messages, Devise token
+links) with REDACTED, in the log and in request samples. The request record keeps the other
+query arguments, because the count window needs them. Rule match details do not: AWS
+substitutes the whole query string there once any single argument is protected, so a SQL
+injection or XSS match in the query string shows no matched text. ExcludeRuleMatchDetails
+would bring that back, secrets included, so it stays off. On older pulumi-aws the preview
+warns and the ACL has no data protection.
+No managed group samples requests: samples keep every header, unredacted, for 3 hours.
+
 Why these defaults (DEVOPS-16642):
   * SizeRestrictions_BODY, NoUserAgent_HEADER and CrossSiteScripting_BODY are the managed
     rules most likely to match legitimate traffic for these apps: content and event bodies
@@ -74,14 +87,16 @@ MANAGED_GROUPS = [
         "version": None,  # unversioned dynamic list
         "count_overrides": [],
         "allowlist_exempt": True,
-        "sampled": True,
+        # Unsampled: console samples keep headers (cookies, bearer tokens) for 3 hours, with no
+        # redaction, and a signed-in user behind a listed address matches too.
+        "sampled": False,
     },
     {
         "key": "known_bad_inputs",
         "name": "AWSManagedRulesKnownBadInputsRuleSet",
         "version": "Version_1.26",
         "count_overrides": [],
-        "sampled": True,
+        "sampled": False,  # as ip_reputation
     },
     {
         "key": "common",
@@ -392,6 +407,43 @@ def _web_acl_supports_association_config():
     return "association_config" in inspect.signature(aws.wafv2.WebAcl._internal_init).parameters
 
 
+# Header values kept out of the log, both in the request record and in rule match details.
+# referer: a page opened from a token link (a Devise reset or confirmation email) sends its
+# full URL, token included, on the requests it makes next.
+SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization", "referer"]
+
+# Query arguments that carry sign-in or session secrets (OAuth codes and state, PKCE
+# verifiers, tokens). Data protection replaces only their values, so the rest of the query
+# string stays in the log for reading attacks.
+SECRET_QUERY_ARGUMENTS = [
+    # OAuth 2.0 and OpenID Connect
+    "code", "state", "code_verifier", "token", "access_token", "id_token", "id_token_hint",
+    "refresh_token", "client_secret", "client_assertion",
+    # SAML redirect binding
+    "SAMLRequest", "SAMLResponse", "RelayState",
+    # Devise token links
+    "reset_password_token", "confirmation_token", "unlock_token", "invitation_token",
+    # Generic credentials and signed links
+    "password", "secret", "api_key", "key", "signature", "sig", "jwt", "session",
+]
+
+
+def _web_acl_supports_data_protection():
+    import inspect
+    return "data_protection_config" in inspect.signature(aws.wafv2.WebAcl._internal_init).parameters
+
+
+def data_protection_config():
+    """Web ACL data protection: the body, SECRET_HEADERS and SECRET_QUERY_ARGUMENTS read REDACTED
+    in WAF logs and request samples."""
+    return {"data_protections": [
+        {"field": {"field_type": "BODY"}, "action": "SUBSTITUTION"},
+        {"field": {"field_type": "SINGLE_HEADER", "field_keys": list(SECRET_HEADERS)}, "action": "SUBSTITUTION"},
+        {"field": {"field_type": "SINGLE_QUERY_ARGUMENT", "field_keys": list(SECRET_QUERY_ARGUMENTS)},
+         "action": "SUBSTITUTION"},
+    ]}
+
+
 def association_config(limit):
     """Body bytes CloudFront forwards to WAF. KB_16 is the default and is omitted."""
     if limit == "KB_16":
@@ -473,6 +525,17 @@ class EdgeWaf(pulumi.ComponentResource):
                     "(WebAcl association_config); this stack installs an older pulumi-aws"
                 )
             acl_extra["association_config"] = assoc
+        if _web_acl_supports_data_protection():
+            acl_extra["data_protection_config"] = data_protection_config()
+        else:
+            pulumi.log.warn(
+                f"WAF {namespace}: no log data protection. It needs pulumi-aws 6.81.0 or later; "
+                "until then, sign-in and token query arguments (OAuth codes, PKCE verifiers, "
+                "reset tokens) are logged in full, and text a SQL injection or XSS rule "
+                "matches in the body or in a redacted header can appear in the WAF log's "
+                "rule match details.",
+                resource=self,
+            )
 
         self.web_acl = aws.wafv2.WebAcl(
             f"{name}-acl",
@@ -505,12 +568,7 @@ class EdgeWaf(pulumi.ComponentResource):
             f"{name}-logging",
             resource_arn=self.web_acl.arn,
             log_destination_configs=[self.log_group.arn],
-            redacted_fields=[
-                {"single_header": {"name": "authorization"}},
-                {"single_header": {"name": "cookie"}},
-                {"single_header": {"name": "x-api-key"}},
-                {"single_header": {"name": "proxy-authorization"}},
-            ],
+            redacted_fields=[{"single_header": {"name": h}} for h in SECRET_HEADERS],
             logging_filter=logging_filter(settings),
             opts=pulumi.ResourceOptions.merge(child, pulumi.ResourceOptions(depends_on=[self.log_group])),
         )

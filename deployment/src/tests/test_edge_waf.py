@@ -214,6 +214,40 @@ def describe_association_config():
             "request_bodies": [{"cloudfronts": [{"default_size_inspection_limit": "KB_64"}]}]}
 
 
+def describe_data_protection_config():
+    def it_protects_the_body_and_every_redacted_header_in_match_details():
+        protections = edge_waf.data_protection_config()["data_protections"]
+        assert all(p["action"] == "SUBSTITUTION" for p in protections)
+        assert not any(p.get("exclude_rule_match_details") for p in protections)
+        fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
+        assert "BODY" in fields
+        assert set(fields["SINGLE_HEADER"]) == set(edge_waf.SECRET_HEADERS)
+
+    def it_protects_only_the_secret_query_arguments():
+        protections = edge_waf.data_protection_config()["data_protections"]
+        fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
+        assert set(fields) == {"BODY", "SINGLE_HEADER", "SINGLE_QUERY_ARGUMENT"}
+        assert set(fields["SINGLE_QUERY_ARGUMENT"]) == set(edge_waf.SECRET_QUERY_ARGUMENTS)
+        assert {"code", "state", "code_verifier", "access_token", "id_token", "SAMLResponse", "RelayState",
+                "reset_password_token", "confirmation_token"} <= set(edge_waf.SECRET_QUERY_ARGUMENTS)
+
+    def it_protects_the_referer_which_carries_token_links():
+        assert "referer" in edge_waf.SECRET_HEADERS
+
+    def it_stays_within_the_aws_key_limits():
+        for p in edge_waf.data_protection_config()["data_protections"]:
+            keys = p["field"].get("field_keys")
+            if keys is not None:
+                assert 1 <= len(keys) <= 100
+                assert all(1 <= len(k) <= 64 and k.strip() for k in keys)
+
+
+def describe_sampling():
+    def it_samples_no_managed_group():
+        rules = edge_waf.build_rules("app", settings(waf_mode="count"), ALLOWLIST_ARN)
+        assert [r["name"] for r in rules if r["visibility_config"]["sampled_requests_enabled"]] == []
+
+
 def describe_logging_filter():
     def it_logs_everything_in_count_mode():
         assert edge_waf.logging_filter(settings(waf_mode="count")) is None
@@ -243,6 +277,21 @@ def describe_log_group_name():
     def it_matches_the_shared_resource_policy_patterns():
         assert edge_waf.log_group_name("central", "cloudfront") == "aws-waf-logs-central-edge"
         assert edge_waf.log_group_name("di-data-pipeline-api", "alb") == "aws-waf-logs-di-data-pipeline-api-alb"
+
+
+needs_data_protection = pytest.mark.skipif(
+    not edge_waf._web_acl_supports_data_protection(),
+    reason="installed pulumi-aws is older than 6.81.0 (no WebAcl data_protection_config)",
+)
+
+
+def as_plain(value):
+    # Outputs come back with tuples and Pulumi's own dict and list types.
+    return json.loads(json.dumps(value, default=list))
+
+
+def assert_none(value):
+    assert value is None
 
 
 def assert_all_us_east_1(regions):
@@ -294,6 +343,19 @@ def describe_container_with_waf():
             return pulumi.Output.all(*[p.region for p in providers]).apply(
                 lambda regions: assert_all_us_east_1(regions))
 
+        @needs_data_protection
+        @pulumi.runtime.test
+        def it_keeps_matched_secrets_out_of_the_log(sut):
+            def check(config):
+                assert as_plain(config) == edge_waf.data_protection_config()
+            return sut.edge_waf.web_acl.data_protection_config.apply(check)
+
+        @pulumi.runtime.test
+        def it_redacts_the_same_headers_it_protects(sut):
+            def check(fields):
+                assert sorted(f["single_header"]["name"] for f in fields) == sorted(edge_waf.SECRET_HEADERS)
+            return sut.edge_waf.logging.redacted_fields.apply(check)
+
         @pulumi.runtime.test
         def it_samples_no_requests(sut):
             def check(config):
@@ -316,6 +378,28 @@ def describe_container_with_waf():
         @pulumi.runtime.test
         def it_associates_the_acl_with_the_load_balancer(sut):
             return assert_outputs_equal(sut.edge_waf.association.resource_arn, sut.load_balancer.arn)
+
+        @needs_data_protection
+        @pulumi.runtime.test
+        def it_keeps_matched_secrets_out_of_the_log(sut):
+            def check(config):
+                assert as_plain(config) == edge_waf.data_protection_config()
+            return sut.edge_waf.web_acl.data_protection_config.apply(check)
+
+        def it_warns_and_omits_data_protection_on_an_older_pulumi_aws(pulumi_set_mocks, component_kwargs, monkeypatch):
+            from strongmind_deployment.container import ContainerComponent
+            warnings = []
+            monkeypatch.setattr(edge_waf, "_web_acl_supports_data_protection", lambda: False)
+            monkeypatch.setattr(edge_waf.pulumi.log, "warn", lambda msg, *a, **k: warnings.append(msg))
+            sut = ContainerComponent("container", **component_kwargs)
+            assert any("pulumi-aws 6.81.0" in w for w in warnings)
+
+            # Older pulumi-aws has no such output at all; newer must leave it unset.
+            if hasattr(sut.edge_waf.web_acl, "data_protection_config"):
+                @pulumi.runtime.test
+                def check():
+                    return sut.edge_waf.web_acl.data_protection_config.apply(lambda c: assert_none(c))
+                return check()
 
         def it_refuses_an_alb_behind_cloudfront_dns(pulumi_set_mocks, component_kwargs):
             from strongmind_deployment.container import ContainerComponent
