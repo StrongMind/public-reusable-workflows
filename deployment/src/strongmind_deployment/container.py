@@ -82,7 +82,8 @@ class ContainerComponent(pulumi.ComponentResource):
                                Must not overlap with existing subnets in the VPC.
                                Defaults to ("172.31.128.0/20", "172.31.144.0/20").
         :key waf_mode: off (default) | count | block. Attaches an AWS WAF web ACL to the app's
-                       CloudFront distribution (or its ALB with waf_attach="alb"). Each waf_*
+                       CloudFront distribution (its ALB with waf_attach="alb", or both with
+                       waf_attach="cloudfront_and_alb"). Each waf_*
                        key may also come from Pulumi config. See edge_waf.py for every waf_* key.
         :key enable_execute_command: Whether ECS Exec is on for the service. Defaults to True.
         :key ingress: Inbound rules on the security group awsx creates for the service (an `Ingress` value or its
@@ -146,6 +147,7 @@ class ContainerComponent(pulumi.ComponentResource):
         self.deployment_maximum_percent = kwargs.get('deployment_maximum_percent', 200)
         self.cloudfront_distribution = None
         self.edge_waf = None
+        self.alb_waf = None  # the ALB's ACL when waf_attach is cloudfront_and_alb
         self.waf_settings = edge_waf.resolve_settings(kwargs)
         self.scheduled_scaling = kwargs.get('scheduled_scaling', False)
         self.pre_scale_time = kwargs.get('pre_scale_time')
@@ -920,23 +922,28 @@ class ContainerComponent(pulumi.ComponentResource):
         settings = self.waf_settings
         if settings["mode"] == "off":
             return
-        if settings["attach"] == "cloudfront" and not kwargs.get('use_cloudfront', True):
+        if settings["attach"] != "alb" and not kwargs.get('use_cloudfront', True):
             raise ValueError("waf_mode needs CloudFront, or waf_attach='alb' for an app without it")
         # Behind CloudFront the regional ACL sees edge IPs, not clients, so IP reputation, the
         # allowlist and the rate rule would match the wrong address. cname=False leaves the
         # app's DNS on the ALB, so its callers reach it directly.
         if settings["attach"] == "alb" and kwargs.get('use_cloudfront', True) and kwargs.get('cname', True):
             raise ValueError("waf_attach='alb' behind CloudFront sees edge IPs, not clients; "
-                             "use waf_attach='cloudfront', or cname=False if callers reach the ALB directly")
-        if settings["attach"] == "alb":
-            self.edge_waf = edge_waf.EdgeWaf(
+                             "use waf_attach='cloudfront', 'cloudfront_and_alb' if callers also reach "
+                             "the ALB on another name, or cname=False if they reach only the ALB")
+        if settings["attach"] in ("alb", "cloudfront_and_alb"):
+            acl = edge_waf.EdgeWaf(
                 qualify_component_name("alb-waf", self.kwargs),
                 namespace=self._waf_namespace(project, stack),
-                settings=settings,
+                settings=edge_waf.acl_settings(settings, "alb"),
                 tags=self.tags,
                 load_balancer_arn=self.load_balancer.arn,
                 opts=pulumi.ResourceOptions(parent=self),
             )
+            if settings["attach"] == "alb":
+                self.edge_waf = acl
+            else:
+                self.alb_waf = acl
 
     def _waf_namespace(self, project, stack):
         return self.kwargs.get('namespace', project if stack == "prod" else f"{stack}-{project}")
@@ -1097,11 +1104,11 @@ class ContainerComponent(pulumi.ComponentResource):
         aliases = [full_name] + additional_domains
 
         web_acl_id = None
-        if self.waf_settings["mode"] != "off" and self.waf_settings["attach"] == "cloudfront":
+        if self.waf_settings["mode"] != "off" and self.waf_settings["attach"] != "alb":
             self.edge_waf = edge_waf.EdgeWaf(
                 qualify_component_name("edge-waf", self.kwargs),
                 namespace=self._waf_namespace(project, stack),
-                settings=self.waf_settings,
+                settings=edge_waf.acl_settings(self.waf_settings, "cloudfront"),
                 tags=self.tags,
                 provider=aws_east_1,
                 opts=pulumi.ResourceOptions(parent=self),

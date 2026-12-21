@@ -12,7 +12,11 @@ the same name, else the default.
                       Groups: ip_reputation, rate, known_bad_inputs, common, sqli, bot_control.
   waf_attach          cloudfront (default): CLOUDFRONT-scope ACL in us-east-1 on the
                       distribution. alb: REGIONAL ACL on the app's ALB, for an app whose
-                      callers reach the ALB without CloudFront.
+                      callers reach the ALB without CloudFront. cloudfront_and_alb: both,
+                      for an app that keeps its CloudFront name while its real callers use
+                      a name pointed straight at the ALB. The ALB ACL then also sees the
+                      requests CloudFront forwards, from CloudFront's addresses, so its rate
+                      rule and Bot Control always count there (see acl_settings).
   waf_excluded_groups groups to leave out, e.g. ["bot_control"] for machine-only APIs.
   waf_count_rules     extra managed sub-rules to keep counted, e.g. ["SQLi_BODY"].
   waf_reblocks        {sub-rule: [exempt path prefixes]}. The sub-rule is counted inside
@@ -75,7 +79,7 @@ import pulumi_aws as aws
 
 MODES = ("off", "count", "block")
 GROUP_MODES = ("count", "block")
-ATTACH = ("cloudfront", "alb")
+ATTACH = ("cloudfront", "alb", "cloudfront_and_alb")
 BODY_INSPECTION_LIMITS = ("KB_16", "KB_32", "KB_48", "KB_64")
 _MIN_ALLOWLIST_PREFIXLEN = 16
 
@@ -273,6 +277,28 @@ def validate_settings(s):
     if not 10 <= s["rate_limit"] <= 2_000_000_000:
         raise ValueError("waf_rate_limit must be between 10 and 2,000,000,000 requests per 5 minutes")
     normalize_allowlist(s["allowlist_cidrs"])
+
+
+# Groups that judge a request by its source address. Behind CloudFront that address is
+# CloudFront's: the rate rule would add every forwarded client together, and Bot Control
+# could not verify a search engine crawler from it. IP reputation is safe, since AWS does
+# not list CloudFront's own addresses.
+_SOURCE_ADDRESS_GROUPS = ("rate", "bot_control")
+
+
+def acl_settings(settings, attach):
+    """Settings for the one ACL at ``attach`` (cloudfront or alb).
+
+    With cloudfront_and_alb the ALB ACL also inspects what CloudFront forwards, which the
+    CloudFront ACL has already checked against the client's own address. There the groups
+    in _SOURCE_ADDRESS_GROUPS always count, whatever waf_mode or waf_group_modes says, and
+    the body limit is the ALB's.
+    """
+    s = dict(settings, attach=attach)
+    if settings["attach"] == "cloudfront_and_alb" and attach == "alb":
+        s["group_modes"] = dict(settings["group_modes"], **{k: "count" for k in _SOURCE_ADDRESS_GROUPS})
+        s["body_inspection_limit"] = "KB_16"
+    return s
 
 
 def group_mode(settings, key):

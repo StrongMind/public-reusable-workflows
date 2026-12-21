@@ -273,6 +273,46 @@ def describe_logging_filter():
         assert edge_waf.logging_filter(settings(waf_mode="block")) is not None
 
 
+def describe_acl_settings():
+    def it_leaves_a_single_acl_as_configured():
+        s = settings(waf_mode="block", waf_group_modes={"rate": "block"})
+        assert edge_waf.acl_settings(s, "cloudfront") == s
+
+    def describe_cloudfront_and_alb():
+        @pytest.fixture
+        def both():
+            return settings(waf_mode="block", waf_attach="cloudfront_and_alb",
+                            waf_group_modes={"rate": "block"}, waf_body_inspection_limit="KB_64")
+
+        def it_gives_the_cloudfront_acl_the_stack_settings(both):
+            cf = edge_waf.acl_settings(both, "cloudfront")
+            assert cf["attach"] == "cloudfront"
+            assert edge_waf.group_mode(cf, "rate") == "block"
+            assert edge_waf.group_mode(cf, "bot_control") == "block"
+            assert cf["body_inspection_limit"] == "KB_64"
+
+        def it_counts_the_source_address_groups_on_the_alb(both):
+            alb = edge_waf.acl_settings(both, "alb")
+            assert alb["attach"] == "alb"
+            assert edge_waf.group_mode(alb, "rate") == "count"
+            assert edge_waf.group_mode(alb, "bot_control") == "count"
+            rules = {r["name"]: r for r in edge_waf.build_rules("app", alb, ALLOWLIST_ARN)}
+            assert rules["rate-per-ip"]["action"] == {"count": {}}
+            assert rules["AWSManagedRulesBotControlRuleSet"]["override_action"] == {"count": {}}
+
+        def it_lets_the_alb_block_on_the_other_groups(both):
+            alb = edge_waf.acl_settings(both, "alb")
+            for key in ("ip_reputation", "known_bad_inputs", "common", "sqli"):
+                assert edge_waf.group_mode(alb, key) == "block"
+
+        def it_inspects_the_alb_default_body_size(both):
+            assert edge_waf.acl_settings(both, "alb")["body_inspection_limit"] == "KB_16"
+
+        def it_does_not_change_the_stack_settings(both):
+            edge_waf.acl_settings(both, "alb")
+            assert both["group_modes"] == {"rate": "block"}
+
+
 def describe_log_group_name():
     def it_matches_the_shared_resource_policy_patterns():
         assert edge_waf.log_group_name("central", "cloudfront") == "aws-waf-logs-central-edge"
@@ -292,6 +332,15 @@ def as_plain(value):
 
 def assert_none(value):
     assert value is None
+
+
+def assert_equal_pair(actual, expected, left, right):
+    assert actual == expected
+    assert left == right
+
+
+def assert_list(actual, expected):
+    assert list(actual) == expected
 
 
 def assert_all_us_east_1(regions):
@@ -407,6 +456,66 @@ def describe_container_with_waf():
             with pytest.raises(ValueError, match="edge IPs"):
                 ContainerComponent("container", **component_kwargs)
 
+        @pulumi.runtime.test
+        def it_makes_no_second_acl(sut):
+            assert sut.alb_waf is None
+
+    def describe_attached_to_cloudfront_and_the_alb():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs["waf_mode"] = "count"
+            component_kwargs["waf_attach"] = "cloudfront_and_alb"
+            # CloudFront keeps its name; callers also reach the ALB on another one.
+            component_kwargs["cname"] = True
+            return component_kwargs
+
+        @pulumi.runtime.test
+        def it_attaches_a_cloudfront_scope_acl_to_the_distribution(sut):
+            return pulumi.Output.all(sut.edge_waf.web_acl.scope, sut.cloudfront_distribution.web_acl_id,
+                                     sut.edge_waf.web_acl.arn).apply(
+                lambda v: assert_equal_pair(v[0], "CLOUDFRONT", v[1], v[2]))
+
+        @pulumi.runtime.test
+        def it_associates_a_regional_acl_with_the_load_balancer(sut):
+            return pulumi.Output.all(sut.alb_waf.web_acl.scope, sut.alb_waf.association.resource_arn,
+                                     sut.load_balancer.arn).apply(
+                lambda v: assert_equal_pair(v[0], "REGIONAL", v[1], v[2]))
+
+        @pulumi.runtime.test
+        def it_gives_each_acl_its_own_name_and_log_group(sut, app_name, stack):
+            return pulumi.Output.all(sut.edge_waf.web_acl.name, sut.alb_waf.web_acl.name,
+                                     sut.edge_waf.log_group.name, sut.alb_waf.log_group.name).apply(
+                lambda v: assert_list(v, [f"{stack}-{app_name}-edge-waf", f"{stack}-{app_name}-alb-waf",
+                                          f"aws-waf-logs-{stack}-{app_name}-edge",
+                                          f"aws-waf-logs-{stack}-{app_name}-alb"]))
+
+        @pulumi.runtime.test
+        def it_puts_only_the_cloudfront_acl_in_us_east_1(sut):
+            assert sut.edge_waf.web_acl._provider is not None
+            assert sut.alb_waf.web_acl._provider is None
+
+        def describe_in_block_mode():
+            @pytest.fixture
+            def component_kwargs(component_kwargs):
+                component_kwargs["waf_mode"] = "block"
+                return component_kwargs
+
+            @pulumi.runtime.test
+            def it_counts_the_rate_rule_and_bot_control_on_the_alb_only(sut):
+                def check(v):
+                    edge, alb = ({r["name"]: as_plain(r) for r in rules} for rules in v)
+                    assert edge["AWSManagedRulesBotControlRuleSet"]["override_action"] == {"none": {}}
+                    assert alb["AWSManagedRulesBotControlRuleSet"]["override_action"] == {"count": {}}
+                    assert alb["AWSManagedRulesKnownBadInputsRuleSet"]["override_action"] == {"none": {}}
+                    assert alb["rate-per-ip"]["action"] == {"count": {}}
+                return pulumi.Output.all(sut.edge_waf.web_acl.rules, sut.alb_waf.web_acl.rules).apply(check)
+
+        def it_still_needs_cloudfront(pulumi_set_mocks, component_kwargs):
+            from strongmind_deployment.container import ContainerComponent
+            component_kwargs["use_cloudfront"] = False
+            with pytest.raises(ValueError, match="needs CloudFront"):
+                ContainerComponent("container", **component_kwargs)
+
 
 from tests.test_rails import a_pulumi_rails_app  # noqa: E402
 
@@ -445,4 +554,20 @@ def describe_rails_with_waf():
         def it_associates_only_the_web_load_balancer(sut):
             assert sut.worker_container.edge_waf is None
             return assert_outputs_equal(sut.web_container.edge_waf.association.resource_arn,
+                                        sut.web_container.load_balancer.arn)
+
+    def describe_attached_to_cloudfront_and_the_alb():
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs["waf_mode"] = "count"
+            component_kwargs["waf_attach"] = "cloudfront_and_alb"
+            component_kwargs["need_worker"] = True
+            return component_kwargs
+
+        @pulumi.runtime.test
+        def it_puts_both_acls_on_the_web_container_only(sut):
+            assert sut.web_container.edge_waf is not None
+            assert sut.worker_container.edge_waf is None and sut.worker_container.alb_waf is None
+            assert sut.migration_container.edge_waf is None and sut.migration_container.alb_waf is None
+            return assert_outputs_equal(sut.web_container.alb_waf.association.resource_arn,
                                         sut.web_container.load_balancer.arn)
