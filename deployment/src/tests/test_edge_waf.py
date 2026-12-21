@@ -245,7 +245,7 @@ def describe_data_protection_config():
     def it_refuses_a_list_over_the_budget(monkeypatch):
         monkeypatch.setattr(edge_waf, "SECRET_QUERY_ARGUMENTS",
                             [*edge_waf.SECRET_QUERY_ARGUMENTS, "one_more"])
-        with pytest.raises(ValueError, match="AWS rejects 30"):
+        with pytest.raises(ValueError, match="keep it to 29 or fewer"):
             edge_waf.data_protection_config()
 
     def it_stays_within_the_aws_key_limits():

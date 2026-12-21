@@ -415,13 +415,13 @@ SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization",
 # Query arguments that carry sign-in or session secrets (OAuth codes and state, tokens).
 # Data protection replaces only their values, so the rest of the query string stays in the
 # log for reading attacks.
-# AWS rejects data protection at an undocumented limit of 30 items (seen with 3 entries and
-# 30 keys). data_protection_config() budgets entries plus keys, the strictest reading, and
-# stays below it (DATA_PROTECTION_ITEM_BUDGET). code_verifier, refresh_token and
-# client_assertion are left out because OAuth and PKCE send them only in the token request's
-# POST body, which BODY already protects. client_secret belongs there too but is kept,
-# because clients do put it in a query string by mistake. RelayState is left out because it
-# is an opaque return value, not a credential.
+# AWS limits data protection to 30 items, which its docs don't mention: it rejected 3 entries
+# with 30 keys and accepted 3 with 27. data_protection_config() counts entries plus keys, the
+# strictest reading, and stays one below the limit (DATA_PROTECTION_ITEM_BUDGET).
+# code_verifier, refresh_token and client_assertion are left out because OAuth and PKCE send
+# them only in the token request's POST body, which BODY already protects. client_secret
+# belongs there too but is kept, because clients do put it in a query string by mistake.
+# RelayState is left out because it is an opaque return value, not a credential.
 SECRET_QUERY_ARGUMENTS = [
     # OAuth 2.0 and OpenID Connect
     "code", "state", "token", "access_token", "id_token", "id_token_hint",
@@ -454,8 +454,8 @@ def data_protection_config():
     ]
     items = len(protections) + sum(len(p["field"].get("field_keys") or []) for p in protections)
     if items > DATA_PROTECTION_ITEM_BUDGET:
-        raise ValueError(f"WAF data protection has {items} items; AWS rejects 30, so keep it to "
-                         f"{DATA_PROTECTION_ITEM_BUDGET} or fewer (entries plus keys)")
+        raise ValueError(f"WAF data protection has {items} items (entries plus keys); keep it to "
+                         f"{DATA_PROTECTION_ITEM_BUDGET} or fewer. AWS rejected 33 and reports the limit as 30")
     return {"data_protections": protections}
 
 
