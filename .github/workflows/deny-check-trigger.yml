@@ -1,0 +1,15 @@
+# DEVOPS-16482 deny check trigger. Test branch only; never merge.
+# Runs on push to the test branch (workflow_dispatch only works for workflows on main).
+name: DEVOPS-16482 deny check trigger
+
+on:
+  push:
+    branches: [test/DEVOPS-16482-deny-check]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  call:
+    uses: ./.github/workflows/docker-build.yml
