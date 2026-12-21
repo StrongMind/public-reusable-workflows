@@ -32,7 +32,7 @@ Log data protection: redacted_fields keeps the listed headers out of the log's r
 headers, but not out of ruleMatchDetails, where SQL injection and XSS rules record the text
 they matched, counted or not. On pulumi-aws 6.81.0 or later the web ACL also gets data
 protection, which replaces the body, those headers' values and the values of
-SECRET_QUERY_ARGUMENTS (OAuth codes and state, PKCE verifiers, SAML messages, Devise token
+SECRET_QUERY_ARGUMENTS (OAuth codes and state, tokens, SAML messages, Devise token
 links) with REDACTED, in the log and in request samples. The request record keeps the other
 query arguments, because the count window needs them. Rule match details do not: AWS
 substitutes the whole query string there once any single argument is protected, so a SQL
@@ -412,20 +412,30 @@ def _web_acl_supports_association_config():
 # full URL, token included, on the requests it makes next.
 SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization", "referer"]
 
-# Query arguments that carry sign-in or session secrets (OAuth codes and state, PKCE
-# verifiers, tokens). Data protection replaces only their values, so the rest of the query
-# string stays in the log for reading attacks.
+# Query arguments that carry sign-in or session secrets (OAuth codes and state, tokens).
+# Data protection replaces only their values, so the rest of the query string stays in the
+# log for reading attacks.
+# AWS rejects data protection at an undocumented limit of 30 items (seen with 3 entries and
+# 30 keys). data_protection_config() budgets entries plus keys, the strictest reading, and
+# stays below it (DATA_PROTECTION_ITEM_BUDGET). code_verifier, refresh_token and
+# client_assertion are left out because OAuth and PKCE send them only in the token request's
+# POST body, which BODY already protects. client_secret belongs there too but is kept,
+# because clients do put it in a query string by mistake. RelayState is left out because it
+# is an opaque return value, not a credential.
 SECRET_QUERY_ARGUMENTS = [
     # OAuth 2.0 and OpenID Connect
-    "code", "state", "code_verifier", "token", "access_token", "id_token", "id_token_hint",
-    "refresh_token", "client_secret", "client_assertion",
+    "code", "state", "token", "access_token", "id_token", "id_token_hint",
+    "client_secret",
     # SAML redirect binding
-    "SAMLRequest", "SAMLResponse", "RelayState",
+    "SAMLRequest", "SAMLResponse",
     # Devise token links
     "reset_password_token", "confirmation_token", "unlock_token", "invitation_token",
     # Generic credentials and signed links
     "password", "secret", "api_key", "key", "signature", "sig", "jwt", "session",
 ]
+
+
+DATA_PROTECTION_ITEM_BUDGET = 29
 
 
 def _web_acl_supports_data_protection():
@@ -436,12 +446,17 @@ def _web_acl_supports_data_protection():
 def data_protection_config():
     """Web ACL data protection: the body, SECRET_HEADERS and SECRET_QUERY_ARGUMENTS read REDACTED
     in WAF logs and request samples."""
-    return {"data_protections": [
+    protections = [
         {"field": {"field_type": "BODY"}, "action": "SUBSTITUTION"},
         {"field": {"field_type": "SINGLE_HEADER", "field_keys": list(SECRET_HEADERS)}, "action": "SUBSTITUTION"},
         {"field": {"field_type": "SINGLE_QUERY_ARGUMENT", "field_keys": list(SECRET_QUERY_ARGUMENTS)},
          "action": "SUBSTITUTION"},
-    ]}
+    ]
+    items = len(protections) + sum(len(p["field"].get("field_keys") or []) for p in protections)
+    if items > DATA_PROTECTION_ITEM_BUDGET:
+        raise ValueError(f"WAF data protection has {items} items; AWS rejects 30, so keep it to "
+                         f"{DATA_PROTECTION_ITEM_BUDGET} or fewer (entries plus keys)")
+    return {"data_protections": protections}
 
 
 def association_config(limit):
@@ -530,7 +545,7 @@ class EdgeWaf(pulumi.ComponentResource):
         else:
             pulumi.log.warn(
                 f"WAF {namespace}: no log data protection. It needs pulumi-aws 6.81.0 or later; "
-                "until then, sign-in and token query arguments (OAuth codes, PKCE verifiers, "
+                "until then, sign-in and token query arguments (OAuth codes, access tokens, "
                 "reset tokens) are logged in full, and text a SQL injection or XSS rule "
                 "matches in the body or in a redacted header can appear in the WAF log's "
                 "rule match details.",

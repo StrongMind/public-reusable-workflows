@@ -228,11 +228,25 @@ def describe_data_protection_config():
         fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
         assert set(fields) == {"BODY", "SINGLE_HEADER", "SINGLE_QUERY_ARGUMENT"}
         assert set(fields["SINGLE_QUERY_ARGUMENT"]) == set(edge_waf.SECRET_QUERY_ARGUMENTS)
-        assert {"code", "state", "code_verifier", "access_token", "id_token", "SAMLResponse", "RelayState",
-                "reset_password_token", "confirmation_token"} <= set(edge_waf.SECRET_QUERY_ARGUMENTS)
+        assert {"code", "state", "access_token", "id_token", "SAMLResponse",
+                "reset_password_token", "confirmation_token", "unlock_token"} <= set(edge_waf.SECRET_QUERY_ARGUMENTS)
 
     def it_protects_the_referer_which_carries_token_links():
         assert "referer" in edge_waf.SECRET_HEADERS
+
+    def it_stays_below_the_aws_item_limit():
+        # UpdateWebACL failed with "Your Data Protection settings have reached the limit of 30
+        # items" at 3 entries and 30 keys. Counting entries and keys together is the strictest
+        # reading of that limit, and the budget stays below it.
+        protections = edge_waf.data_protection_config()["data_protections"]
+        items = len(protections) + sum(len(p["field"].get("field_keys") or []) for p in protections)
+        assert items <= edge_waf.DATA_PROTECTION_ITEM_BUDGET < 30
+
+    def it_refuses_a_list_over_the_budget(monkeypatch):
+        monkeypatch.setattr(edge_waf, "SECRET_QUERY_ARGUMENTS",
+                            [*edge_waf.SECRET_QUERY_ARGUMENTS, "one_more"])
+        with pytest.raises(ValueError, match="AWS rejects 30"):
+            edge_waf.data_protection_config()
 
     def it_stays_within_the_aws_key_limits():
         for p in edge_waf.data_protection_config()["data_protections"]:
