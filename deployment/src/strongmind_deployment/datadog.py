@@ -3,7 +3,7 @@ import pulumi_awsx as awsx
 
 OTLP_HTTP_PORT = 4318
 AGENT_CONTAINER_NAME = "datadog-agent"
-AGENT_IMAGE = "gcr.io/datadoghq/agent:7.86.1"
+AGENT_IMAGE = "gcr.io/datadoghq/agent:7.87.0"
 DD_API_KEY_SECRET_NAME = "datadog/ecs-agent-api-key"
 
 
