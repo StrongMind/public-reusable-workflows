@@ -21,6 +21,7 @@ dependencies = [
     "pulumi>=3.110.0",
     "pulumi-aws",
     "pulumi-awsx",
+    "pulumi-datadog",
     "pulumi-random",
     "boto3",
     "setuptools<81",
