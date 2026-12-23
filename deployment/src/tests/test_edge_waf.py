@@ -239,13 +239,20 @@ def describe_query_string_masking():
     @pytest.mark.parametrize("days, masked", [(-1, True), (0, False), (1, False), (90, False)])
     def it_keeps_query_strings_only_through_the_end_date(days, masked):
         s = settings(waf_log_query_strings_until=days_from_now(days))
-        assert edge_waf.masks_query_strings(s) is masked
+        assert s["mask_query_strings"] is masked
         assert ({"query_string": {}} in edge_waf.redacted_fields(s)) is masked
         assert ("QUERY_STRING" in protected(edge_waf.data_protection_config(s))) is masked
 
     def it_reads_the_end_date_from_stack_config():
         s = edge_waf.resolve_settings({}, FakeConfig({"waf_log_query_strings_until": days_from_now(5)}))
-        assert not edge_waf.masks_query_strings(s)
+        assert not s["mask_query_strings"]
+
+    def it_keeps_one_decision_when_the_end_date_passes_mid_deploy(monkeypatch):
+        s = settings(waf_log_query_strings_until=days_from_now(0))
+        tomorrow = edge_waf._today() + datetime.timedelta(days=1)
+        monkeypatch.setattr(edge_waf, "_today", lambda: tomorrow)
+        assert {"query_string": {}} not in edge_waf.redacted_fields(s)
+        assert "QUERY_STRING" not in protected(edge_waf.data_protection_config(s))
 
     @pytest.mark.parametrize("make", [settings, logs_queries])
     def it_redacts_the_secret_headers_either_way(make):

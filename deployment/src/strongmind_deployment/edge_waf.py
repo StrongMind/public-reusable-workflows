@@ -258,6 +258,8 @@ def resolve_settings(kwargs, config=None):
         "log_query_strings_until": pick("waf_log_query_strings_until", None),
     }
     validate_settings(settings)
+    # Decided once, so the web ACL and its logging agree even if a deploy crosses midnight UTC.
+    settings["mask_query_strings"] = masks_query_strings(settings)
     return settings
 
 
@@ -487,13 +489,13 @@ def _web_acl_supports_data_protection():
 def redacted_fields(settings):
     """What the log's request record leaves out. Works on every pulumi-aws the apps use."""
     fields = [{"single_header": {"name": h}} for h in SECRET_HEADERS]
-    return [{"query_string": {}}, *fields] if masks_query_strings(settings) else fields
+    return [{"query_string": {}}, *fields] if settings["mask_query_strings"] else fields
 
 
 def data_protection_config(settings):
     """Web ACL data protection: the body, SECRET_HEADERS and the query string (or, while the
     stack logs query strings, SECRET_QUERY_ARGUMENTS) read REDACTED in WAF logs and samples."""
-    query = ({"field_type": "QUERY_STRING"} if masks_query_strings(settings)
+    query = ({"field_type": "QUERY_STRING"} if settings["mask_query_strings"]
              else {"field_type": "SINGLE_QUERY_ARGUMENT", "field_keys": list(SECRET_QUERY_ARGUMENTS)})
     protections = [
         {"field": {"field_type": "BODY"}, "action": "SUBSTITUTION"},
@@ -595,7 +597,7 @@ class EdgeWaf(pulumi.ComponentResource):
                 f"WAF {namespace}: no log data protection. It needs pulumi-aws 6.81.0 or later; "
                 "until then, text a SQL injection or XSS rule matches in the request body can "
                 "appear in the WAF log's rule match details"
-                + ("." if masks_query_strings(settings) else
+                + ("." if settings["mask_query_strings"] else
                    ", and query strings are logged in full, sign-in codes and tokens included."),
                 resource=self,
             )
