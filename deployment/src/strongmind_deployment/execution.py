@@ -80,7 +80,9 @@ class ExecutionResourceProvider(pulumi.dynamic.ResourceProvider):
                 cluster=inputs['cluster'],
                 tasks=[task_id]
             )
-        exit_code = task['tasks'][0]['containers'][0]['exitCode']
+        exit_code = task['tasks'][0]['containers'][0].get('exitCode')
+        if exit_code is None:
+            raise Exception(f"Task stopped without an exit code: {task['tasks'][0].get('stoppedReason')}")
         if exit_code:
             logs = boto3.client('logs')
             family = str(inputs['family'])

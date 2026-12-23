@@ -424,6 +424,362 @@ def describe_a_pulumi_rails_component():
                                          sut.web_container.secrets,
                                          sut.worker_container.secrets).apply(check)
 
+    def describe_secret_entries():
+        @pytest.fixture
+        def default_execution_policy():
+            return json.dumps({
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Action": [
+                            "ecs:*",
+                            "ecr:GetAuthorizationToken",
+                            "ecr:BatchCheckLayerAvailability",
+                            "ecr:GetDownloadUrlForLayer",
+                            "ecr:BatchGetImage",
+                            "ecr:GetRepositoryPolicy",
+                            "ecr:DescribeRepositories",
+                            "ecr:ListImages",
+                            "ecr:DescribeImages",
+                            "ecr:InitiateLayerUpload",
+                            "ecr:UploadLayerPart",
+                            "ecr:CompleteLayerUpload",
+                            "ecr:PutImage",
+                            "logs:CreateLogStream",
+                            "logs:PutLogEvents",
+                            "secretsmanager:GetSecretValue",
+                        ],
+                        "Effect": "Allow",
+                        "Resource": "*",
+                    }
+                ],
+            })
+
+        @pytest.fixture
+        def component_kwargs(component_kwargs):
+            component_kwargs['need_worker'] = True
+            return component_kwargs
+
+        @pytest.fixture
+        def service_dependencies(monkeypatch):
+            from strongmind_deployment import container
+            recorded = {}
+            fargate_service = container.awsx.ecs.FargateService
+
+            def recording(resource_name, *args, opts=None, **kwargs):
+                recorded[resource_name] = list(opts.depends_on or [])
+                return fargate_service(resource_name, *args, opts=opts, **kwargs)
+
+            monkeypatch.setattr(container.awsx.ecs, "FargateService", recording)
+            return recorded
+
+        @pytest.fixture
+        def sut(service_dependencies, sut):
+            return sut
+
+        def describe_by_default():
+            @pulumi.runtime.test
+            def it_does_not_order_the_services_after_the_execution_policy(sut, service_dependencies):
+                assert service_dependencies
+                for container in [sut.web_container, sut.worker_container]:
+                    assert container.execution_policy not in sum(service_dependencies.values(), [])
+
+            @pulumi.runtime.test
+            def it_lets_every_execution_role_read_any_secret(sut, default_execution_policy):
+                def check(policies):
+                    for policy in policies:
+                        assert policy == default_execution_policy
+
+                return pulumi.Output.all(sut.migration_container.execution_policy.policy,
+                                         sut.web_container.execution_policy.policy,
+                                         sut.worker_container.execution_policy.policy).apply(check)
+
+            @pulumi.runtime.test
+            def it_does_not_scope_secret_access(sut):
+                assert 'scope_secret_access' not in sut.kwargs
+                assert not sut.web_container.scope_secret_access
+
+        def describe_when_set():
+            @pytest.fixture
+            def api_secret_arn():
+                return "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/stage/api-AbCdEf"
+
+            @pytest.fixture
+            def signing_secret_arn():
+                return "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/stage/signing-GhIjKl"
+
+            @pytest.fixture
+            def secret_entries(api_secret_arn, signing_secret_arn):
+                return {
+                    "API_TOKEN": {"arn": api_secret_arn, "key": "API_TOKEN"},
+                    "API_DOMAIN": {"arn": pulumi.Output.from_input(api_secret_arn), "key": "API_DOMAIN"},
+                    "SIGNING_KEY": {"arn": signing_secret_arn},
+                }
+
+            @pytest.fixture
+            def component_kwargs(component_kwargs, secret_entries):
+                component_kwargs['secret_entries'] = secret_entries
+                return component_kwargs
+
+            @pytest.fixture
+            def expected_secrets(api_secret_arn, signing_secret_arn):
+                return [
+                    {"name": "API_TOKEN", "valueFrom": f"{api_secret_arn}:API_TOKEN::"},
+                    {"name": "API_DOMAIN", "valueFrom": f"{api_secret_arn}:API_DOMAIN::"},
+                    {"name": "SIGNING_KEY", "valueFrom": signing_secret_arn},
+                ]
+
+            def _scoped_policy(default_execution_policy, secret_arns):
+                policy = json.loads(default_execution_policy)
+                statement = policy["Statement"][0]
+                statement["Action"].remove("secretsmanager:GetSecretValue")
+                policy["Statement"].append({
+                    "Action": "secretsmanager:GetSecretValue",
+                    "Effect": "Allow",
+                    "Resource": sorted(secret_arns),
+                })
+                return json.dumps(policy)
+
+            @pulumi.runtime.test
+            def it_passes_only_the_entries_to_every_container(sut, expected_secrets):
+                def check(containers_secrets):
+                    for secrets in containers_secrets:
+                        assert secrets == expected_secrets
+
+                return pulumi.Output.all(sut.migration_container.secrets,
+                                         sut.web_container.secrets,
+                                         sut.worker_container.secrets).apply(check)
+
+            @pulumi.runtime.test
+            def it_starts_each_service_after_its_scoped_execution_policy(sut, service_dependencies):
+                dependencies = sum(service_dependencies.values(), [])
+                assert sut.web_container.execution_policy in dependencies
+                assert sut.worker_container.execution_policy in dependencies
+
+            def describe_with_a_name_the_component_already_sets():
+                @pytest.mark.parametrize("name", ["RAILS_MASTER_KEY", "DB_PASSWORD", "DB_PASS", "MY_SETTING"])
+                def it_refuses_it(name, pulumi_set_mocks, component_kwargs, api_secret_arn):
+                    import strongmind_deployment.rails
+                    component_kwargs['env_vars'] = {'MY_SETTING': 'x'}
+                    component_kwargs['secret_entries'] = {name: {"arn": api_secret_arn, "key": name}}
+                    with pytest.raises(ValueError, match=name):
+                        strongmind_deployment.rails.RailsComponent("rails", **component_kwargs)
+
+                @pytest.mark.parametrize("name", ["DB_HOST", "RAILS_ENV", "NAMESPACE", "PROCESS_TYPE"])
+                def it_refuses_names_added_while_building_the_containers(name, pulumi_set_mocks, component_kwargs,
+                                                                         api_secret_arn):
+                    import strongmind_deployment.rails
+                    component_kwargs['secret_entries'] = {name: {"arn": api_secret_arn, "key": name}}
+                    with pytest.raises(ValueError, match=name):
+                        strongmind_deployment.rails.RailsComponent("rails", **component_kwargs)
+
+            @pulumi.runtime.test
+            def it_scopes_secret_access_by_default(sut):
+                for container in [sut.migration_container, sut.web_container, sut.worker_container]:
+                    assert container.scope_secret_access
+
+            def describe_with_scoping_off():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['scope_secret_access'] = False
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_still_passes_only_the_entries(sut, expected_secrets):
+                    def check(containers_secrets):
+                        for secrets in containers_secrets:
+                            assert secrets == expected_secrets
+
+                    return pulumi.Output.all(sut.migration_container.secrets,
+                                             sut.web_container.secrets,
+                                             sut.worker_container.secrets).apply(check)
+
+                @pulumi.runtime.test
+                def it_keeps_the_unscoped_execution_policy(sut, default_execution_policy):
+                    def check(policies):
+                        for policy in policies:
+                            assert policy == default_execution_policy
+
+                    return pulumi.Output.all(sut.migration_container.execution_policy.policy,
+                                             sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
+                @pulumi.runtime.test
+                def it_does_not_order_the_services_after_the_execution_policy(sut, service_dependencies):
+                    for container in [sut.web_container, sut.worker_container]:
+                        assert container.execution_policy not in sum(service_dependencies.values(), [])
+
+            def describe_with_sidecar_secrets_outside_secrets():
+                @pytest.fixture
+                def registry_secret_arn():
+                    return "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/registry-MnOpQr"
+
+                @pytest.fixture
+                def log_secret_arn():
+                    return "arn:aws:secretsmanager:us-west-2:123456789012:secret:example/log-token-StUvWx"
+
+                @pytest.fixture
+                def component_kwargs(component_kwargs, registry_secret_arn, log_secret_arn):
+                    component_kwargs['sidecar_containers'] = [
+                        awsx.ecs.TaskDefinitionContainerDefinitionArgs(
+                            name="private-sidecar",
+                            image="registry.example.com/sidecar:1",
+                            repository_credentials=awsx.ecs.TaskDefinitionRepositoryCredentialsArgs(
+                                credentials_parameter=registry_secret_arn),
+                        ),
+                        awsx.ecs.TaskDefinitionContainerDefinitionArgs(
+                            name="log-sidecar",
+                            image="example/log-sidecar:1",
+                            log_configuration=awsx.ecs.TaskDefinitionLogConfigurationArgs(
+                                log_driver="splunk",
+                                secret_options=[awsx.ecs.TaskDefinitionSecretArgs(
+                                    name="splunk-token", value_from=f"{log_secret_arn}:token::")],
+                            ),
+                        ),
+                    ]
+                    return component_kwargs
+
+                @pulumi.runtime.test
+                def it_lets_the_web_and_worker_roles_read_the_registry_credentials(sut, registry_secret_arn):
+                    def check(policies):
+                        for policy in policies:
+                            assert registry_secret_arn in json.loads(policy)["Statement"][1]["Resource"]
+
+                    return pulumi.Output.all(sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
+                @pulumi.runtime.test
+                def it_lets_the_web_and_worker_roles_read_the_log_secret_options(sut, log_secret_arn):
+                    def check(policies):
+                        for policy in policies:
+                            assert log_secret_arn in json.loads(policy)["Statement"][1]["Resource"]
+
+                    return pulumi.Output.all(sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
+            @pulumi.runtime.test
+            def it_still_creates_the_bundled_secret(sut, namespace):
+                return assert_output_equals(sut.secret.sm_secret.name, f"{namespace}-secrets")
+
+            @pulumi.runtime.test
+            def it_lets_each_execution_role_read_only_those_secrets(sut, default_execution_policy,
+                                                                    api_secret_arn, signing_secret_arn):
+                expected = _scoped_policy(default_execution_policy, [api_secret_arn, signing_secret_arn])
+
+                def check(policies):
+                    for policy in policies:
+                        assert policy == expected
+
+                return pulumi.Output.all(sut.migration_container.execution_policy.policy,
+                                         sut.web_container.execution_policy.policy,
+                                         sut.worker_container.execution_policy.policy).apply(check)
+
+            def describe_with_no_entries():
+                @pytest.fixture
+                def secret_entries():
+                    return {}
+
+                @pulumi.runtime.test
+                def it_passes_no_secrets(sut):
+                    return assert_output_equals(sut.web_container.secrets, [])
+
+                @pulumi.runtime.test
+                def it_lets_the_execution_role_read_no_secrets(sut, default_execution_policy):
+                    policy = json.loads(default_execution_policy)
+                    policy["Statement"][0]["Action"].remove("secretsmanager:GetSecretValue")
+                    return assert_output_equals(sut.web_container.execution_policy.policy, json.dumps(policy))
+
+            def describe_with_datadog():
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['datadog'] = True
+                    return component_kwargs
+
+                @pytest.fixture
+                def datadog_key_arn():
+                    return "arn:aws:secretsmanager:us-west-2:123456789012:secret:datadog/ecs-agent-api-key-AbCdEf"
+
+                @pulumi.runtime.test
+                def it_also_lets_the_web_and_worker_roles_read_the_agent_key(sut, default_execution_policy,
+                                                                             api_secret_arn, signing_secret_arn,
+                                                                             datadog_key_arn):
+                    expected = _scoped_policy(default_execution_policy,
+                                             [api_secret_arn, signing_secret_arn, datadog_key_arn])
+
+                    def check(policies):
+                        for policy in policies:
+                            assert policy == expected
+
+                    return pulumi.Output.all(sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
+                @pulumi.runtime.test
+                def it_leaves_the_agent_key_off_the_migration_role(sut, default_execution_policy,
+                                                                    api_secret_arn, signing_secret_arn):
+                    return assert_output_equals(sut.migration_container.execution_policy.policy,
+                                                _scoped_policy(default_execution_policy,
+                                                              [api_secret_arn, signing_secret_arn]))
+
+            def describe_with_db_password_from_secret():
+                @pytest.fixture
+                def pulumi_mocks(faker, master_db_password):
+                    mocks = get_pulumi_mocks(faker, master_db_password)
+                    new_resource = mocks.new_resource
+
+                    def with_full_secret_arns(args):
+                        resource_id, outputs = new_resource(args)
+                        if args.typ == "aws:secretsmanager/secret:Secret":
+                            outputs = {**outputs,
+                                       "arn": f"arn:aws:secretsmanager:us-west-2:123456789012:secret:{args.name}-MnOpQr"}
+                        return [resource_id, outputs]
+
+                    mocks.new_resource = with_full_secret_arns
+                    return mocks
+
+                @pytest.fixture
+                def component_kwargs(component_kwargs):
+                    component_kwargs['db_password_from_secret'] = True
+                    return component_kwargs
+
+                @pytest.fixture
+                def sidekiq_present(when):
+                    from strongmind_deployment import rails
+                    when(rails).sidekiq_present().thenReturn(True)
+
+                @pytest.fixture
+                def sut(sidekiq_present, sut):
+                    return sut
+
+                @pulumi.runtime.test
+                def it_adds_the_password_to_the_entries(sut, expected_secrets):
+                    def check(args):
+                        secret_arn, version_id, *containers_secrets = args
+                        value_from = f"{secret_arn}:::{version_id}"
+                        for secrets in containers_secrets:
+                            assert secrets == expected_secrets + [{"name": "DB_PASSWORD", "valueFrom": value_from},
+                                                                  {"name": "DB_PASS", "valueFrom": value_from}]
+
+                    return pulumi.Output.all(sut.db_password_secret.arn,
+                                             sut.db_password_secret_version.version_id,
+                                             sut.migration_container.secrets,
+                                             sut.web_container.secrets,
+                                             sut.worker_container.secrets).apply(check)
+
+                @pulumi.runtime.test
+                def it_lets_the_execution_roles_read_the_password_secret(sut, default_execution_policy,
+                                                                         api_secret_arn, signing_secret_arn):
+                    def check(args):
+                        db_password_arn, *policies = args
+                        expected = _scoped_policy(default_execution_policy,
+                                                  [api_secret_arn, signing_secret_arn, db_password_arn])
+                        for policy in policies:
+                            assert policy == expected
+
+                    return pulumi.Output.all(sut.db_password_secret.arn,
+                                             sut.migration_container.execution_policy.policy,
+                                             sut.web_container.execution_policy.policy,
+                                             sut.worker_container.execution_policy.policy).apply(check)
+
     def describe_a_rds_postgres_cluster():
         @pulumi.runtime.test
         def it_has_a_password(sut):

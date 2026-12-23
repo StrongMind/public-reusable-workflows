@@ -10,7 +10,7 @@ from pulumi import export, Output
 import boto3
 from botocore.exceptions import ClientError
 
-from strongmind_deployment import operations
+from strongmind_deployment import datadog, operations
 from strongmind_deployment.container import ContainerComponent
 from strongmind_deployment.execution import ExecutionComponent, ExecutionResourceInputs
 from strongmind_deployment.redis import RedisComponent, QueueComponent, CacheComponent
@@ -63,6 +63,23 @@ class RailsComponent(pulumi.ComponentResource):
                                       valueFrom pins the secret version, so a new password deploys new tasks.
                                       Earlier task definition revisions keep the plaintext password; rotate it
                                       after opting in on an existing stack.
+        :key secret_entries: Optional dictionary of environment variable name to the Secrets Manager entry it comes
+                             from, as {"arn": <full secret ARN>, "key": <JSON key in the secret>}. Leave out "key"
+                             to pass the whole secret value. When set, the containers get these instead of every key
+                             in the {namespace}-secrets entry, and each execution role may read only the secrets its
+                             task definition names (see ContainerComponent's scope_secret_access). An empty dictionary
+                             means no app secrets. Names may not repeat RAILS_MASTER_KEY, DB_PASSWORD, DB_PASS
+                             or an env_vars key. The {namespace}-secrets entry is still created and kept, so
+                             nothing is deleted when a stack opts in. Defaults to None (every key in
+                             {namespace}-secrets, execution roles may read any secret).
+        :key scope_secret_access: With secret_entries set, whether each execution role may read only the secrets
+                                  its task definition names. Defaults to True when secret_entries is set. The
+                                  policy is narrowed in place, so once it is on, earlier task definition revisions
+                                  can no longer start tasks that read other secrets. Opt in an existing stack in
+                                  two deploys: first add secret_entries with scope_secret_access=False and wait
+                                  until the services are steady, then remove scope_secret_access=False. After
+                                  scoping is on, roll back through Pulumi (deploy the earlier code), not by pointing
+                                  a service at an older task definition revision.
         :key storage: Whether to create an S3 bucket for the Rails application. Defaults to False.
         :key storage_private: Sets the bucket to public when false. Defaults to True.
         :key custom_health_check_path: The path to use for the health check. Defaults to `/up`.
@@ -144,6 +161,12 @@ class RailsComponent(pulumi.ComponentResource):
         if self.kwargs.get('allow_db_from_web_and_worker') and self.kwargs.get('use_nat_gateway'):
             raise ValueError("allow_db_from_web_and_worker needs each service's own security group, "
                              "and services behind use_nat_gateway don't have one")
+        if self.kwargs.get('secret_entries') is not None:
+            clashing = sorted(set(self.kwargs['secret_entries'])
+                              & ({'RAILS_MASTER_KEY', 'DB_PASSWORD', 'DB_PASS'} | set(self.kwargs.get('env_vars') or {})))
+            if clashing:
+                raise ValueError(f"secret_entries names already set as environment variables: {', '.join(clashing)}")
+            self.kwargs.setdefault('scope_secret_access', True)
         self.worker_log_metric_filters = self.kwargs.get('worker_log_metric_filters', [])
         self.snapshot_identifier = self.kwargs.get('snapshot_identifier', None)
         self.kms_key_id = self.kwargs.get('kms_key_id', None)
@@ -350,6 +373,8 @@ class RailsComponent(pulumi.ComponentResource):
         self.kwargs['autoscale'] = False
         self.kwargs['worker_autoscale'] = False
 
+        self.check_secret_entry_names()
+
         # Sidecars stay off: the execution provider reads the first container's exit code.
         self.migration_container = ContainerComponent(
             qualify_component_name("migration", self.kwargs),
@@ -458,10 +483,34 @@ class RailsComponent(pulumi.ComponentResource):
             opts=pulumi.ResourceOptions(parent=self.db_password_secret)
         )
 
+    def check_secret_entry_names(self):
+        if self.kwargs.get('secret_entries') is None:
+            return
+        set_names = set(self.kwargs['env_vars']) | {'PROCESS_TYPE'}
+        if self.kwargs.get('datadog'):
+            set_names |= set(datadog.otel_env_vars('', '', ':', '/up'))
+        clashing = sorted(set(self.kwargs['secret_entries']) & set_names)
+        if clashing:
+            raise ValueError(f"secret_entries names already set as environment variables: {', '.join(clashing)}")
+
     def container_secrets(self):
+        if self.kwargs.get('secret_entries') is not None:
+            return self.secret_entries_secrets()
         if not self.kwargs.get('db_password_from_secret'):
             return self.secret.get_secrets()
         return Output.all(self.secret.get_secrets_output(),
+                          self.db_password_secret.arn,
+                          self.db_password_secret_version.version_id).apply(with_db_password_secrets)
+
+    def secret_entries_secrets(self):
+        app_secrets = Output.from_input([
+            {"name": name, "valueFrom": Output.concat(entry["arn"], f":{entry['key']}::") if entry.get("key")
+             else entry["arn"]}
+            for name, entry in self.kwargs['secret_entries'].items()
+        ])
+        if not self.kwargs.get('db_password_from_secret'):
+            return app_secrets
+        return Output.all(app_secrets,
                           self.db_password_secret.arn,
                           self.db_password_secret_version.version_id).apply(with_db_password_secrets)
 
