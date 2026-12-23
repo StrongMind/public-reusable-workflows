@@ -27,18 +27,31 @@ the same name, else the default.
   waf_body_inspection_limit  KB_16 (default) .. KB_64; CloudFront only; above KB_16 needs
                              pulumi-aws 6+ in the app.
   waf_log_retention_days     default 365.
+  waf_log_query_strings_until  YYYY-MM-DD, at most 90 days ahead. Unset (the default) masks
+                      the whole query string in the log. While an app is being tuned, this
+                      keeps query strings readable through that date; the first deploy after
+                      it masks them again.
 
-Log data protection: redacted_fields keeps the listed headers out of the log's request
-headers, but not out of ruleMatchDetails, where SQL injection and XSS rules record the text
-they matched, counted or not. On pulumi-aws 6.81.0 or later the web ACL also gets data
-protection, which replaces the body, those headers' values and the values of
-SECRET_QUERY_ARGUMENTS (OAuth codes and state, tokens, SAML messages, Devise token
-links) with REDACTED, in the log and in request samples. The request record keeps the other
-query arguments, because the count window needs them. Rule match details do not: AWS
-substitutes the whole query string there once any single argument is protected, so a SQL
-injection or XSS match in the query string shows no matched text. ExcludeRuleMatchDetails
-would bring that back, secrets included, so it stays off. On older pulumi-aws the preview
-warns and the ACL has no data protection.
+Log data protection: any app can put personal data or a token in a URL, so the log's request
+record masks the whole query string, along with SECRET_HEADERS (redacted_fields, on every
+pulumi-aws). ruleMatchDetails, where SQL injection and XSS rules record the text they matched,
+counted or not, is masked too when the rule inspects one of those fields. redacted_fields
+can't name the body, so a body match still shows its text. On pulumi-aws 6.81.0 or later the
+web ACL also gets data protection, which replaces the body, the query string and those
+headers' values with REDACTED there and in request samples. On older pulumi-aws the preview
+warns and the ACL has no data protection. The path is never masked, so keep personal data and
+tokens out of it.
+
+The cost is that a match in the query string shows the rule and path but not the text. With
+waf_log_query_strings_until set, the log keeps query strings except, on pulumi-aws 6.81.0 or
+later, the values of SECRET_QUERY_ARGUMENTS (OAuth codes and state, tokens, SAML messages,
+Devise token links). Rule match details can show query text during that time, on every
+pulumi-aws. AWS documents that protecting any single argument masks the whole query string
+there, but a stage test (2026-12-23) still showed the text SQLi_QUERYARGUMENTS matched.
+
+A masking change reaches a running web ACL gradually: allow 15 minutes on a busy app, and
+longer on a quiet one. In the same test, a web ACL left idle for over an hour still applied
+the old setting to about half its requests, until steady traffic reached it.
 No managed group samples requests: samples keep every header, unredacted, for 3 hours.
 
 Why these defaults (DEVOPS-16642):
@@ -68,6 +81,7 @@ also hide real changes, such as a switch to block. Upgrading the app to pulumi-a
 or later should remove the noise.
 """
 
+import datetime
 import ipaddress
 
 import pulumi
@@ -78,6 +92,8 @@ GROUP_MODES = ("count", "block")
 ATTACH = ("cloudfront", "alb")
 BODY_INSPECTION_LIMITS = ("KB_16", "KB_32", "KB_48", "KB_64")
 _MIN_ALLOWLIST_PREFIXLEN = 16
+# Long enough to tune an app, short enough that an opt-out can't be forgotten for a year.
+MAX_QUERY_STRING_LOGGING_DAYS = 90
 
 # Ordered as evaluated (the rate rule goes right after ip_reputation).
 MANAGED_GROUPS = [
@@ -239,8 +255,11 @@ def resolve_settings(kwargs, config=None):
         "allowlist_cidrs": list(pick("waf_allowlist_cidrs", [], "get_object")),
         "body_inspection_limit": pick("waf_body_inspection_limit", "KB_16"),
         "log_retention_days": int(pick("waf_log_retention_days", 365)),
+        "log_query_strings_until": pick("waf_log_query_strings_until", None),
     }
     validate_settings(settings)
+    # Decided once, so the web ACL and its logging agree even if a deploy crosses midnight UTC.
+    settings["mask_query_strings"] = masks_query_strings(settings)
     return settings
 
 
@@ -273,6 +292,31 @@ def validate_settings(s):
     if not 10 <= s["rate_limit"] <= 2_000_000_000:
         raise ValueError("waf_rate_limit must be between 10 and 2,000,000,000 requests per 5 minutes")
     normalize_allowlist(s["allowlist_cidrs"])
+    until = _query_string_logging_end(s)
+    if until is not None and until > _today() + datetime.timedelta(days=MAX_QUERY_STRING_LOGGING_DAYS):
+        raise ValueError(f"waf_log_query_strings_until {until} is more than "
+                         f"{MAX_QUERY_STRING_LOGGING_DAYS} days ahead; pick a nearer end date")
+
+
+def _today():
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def _query_string_logging_end(settings):
+    value = settings.get("log_query_strings_until")
+    if value is None:
+        return None
+    try:
+        return datetime.datetime.strptime(str(value), "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError(f"waf_log_query_strings_until must be a date like 2027-01-31, got {value!r}") from None
+
+
+def masks_query_strings(settings):
+    """True unless the stack opted out and its end date has not passed. A past date masks again
+    rather than failing, so an expired opt-out never stops a deploy."""
+    until = _query_string_logging_end(settings)
+    return until is None or _today() > until
 
 
 def group_mode(settings, key):
@@ -412,9 +456,8 @@ def _web_acl_supports_association_config():
 # full URL, token included, on the requests it makes next.
 SECRET_HEADERS = ["authorization", "cookie", "x-api-key", "proxy-authorization", "referer"]
 
-# Query arguments that carry sign-in or session secrets (OAuth codes and state, tokens).
-# Data protection replaces only their values, so the rest of the query string stays in the
-# log for reading attacks.
+# Query arguments that carry sign-in or session secrets (OAuth codes and state, tokens). Used
+# only while waf_log_query_strings_until keeps the rest of the query string in the log.
 # AWS limits data protection to 30 items, which its docs don't mention: it rejected 3 entries
 # with 30 keys and accepted 3 with 27. data_protection_config() counts entries plus keys, the
 # strictest reading, and stays one below the limit (DATA_PROTECTION_ITEM_BUDGET).
@@ -443,14 +486,21 @@ def _web_acl_supports_data_protection():
     return "data_protection_config" in inspect.signature(aws.wafv2.WebAcl._internal_init).parameters
 
 
-def data_protection_config():
-    """Web ACL data protection: the body, SECRET_HEADERS and SECRET_QUERY_ARGUMENTS read REDACTED
-    in WAF logs and request samples."""
+def redacted_fields(settings):
+    """What the log's request record leaves out. Works on every pulumi-aws the apps use."""
+    fields = [{"single_header": {"name": h}} for h in SECRET_HEADERS]
+    return [{"query_string": {}}, *fields] if settings["mask_query_strings"] else fields
+
+
+def data_protection_config(settings):
+    """Web ACL data protection: the body, SECRET_HEADERS and the query string (or, while the
+    stack logs query strings, SECRET_QUERY_ARGUMENTS) read REDACTED in WAF logs and samples."""
+    query = ({"field_type": "QUERY_STRING"} if settings["mask_query_strings"]
+             else {"field_type": "SINGLE_QUERY_ARGUMENT", "field_keys": list(SECRET_QUERY_ARGUMENTS)})
     protections = [
         {"field": {"field_type": "BODY"}, "action": "SUBSTITUTION"},
         {"field": {"field_type": "SINGLE_HEADER", "field_keys": list(SECRET_HEADERS)}, "action": "SUBSTITUTION"},
-        {"field": {"field_type": "SINGLE_QUERY_ARGUMENT", "field_keys": list(SECRET_QUERY_ARGUMENTS)},
-         "action": "SUBSTITUTION"},
+        {"field": query, "action": "SUBSTITUTION"},
     ]
     items = len(protections) + sum(len(p["field"].get("field_keys") or []) for p in protections)
     if items > DATA_PROTECTION_ITEM_BUDGET:
@@ -541,14 +591,14 @@ class EdgeWaf(pulumi.ComponentResource):
                 )
             acl_extra["association_config"] = assoc
         if _web_acl_supports_data_protection():
-            acl_extra["data_protection_config"] = data_protection_config()
+            acl_extra["data_protection_config"] = data_protection_config(settings)
         else:
             pulumi.log.warn(
                 f"WAF {namespace}: no log data protection. It needs pulumi-aws 6.81.0 or later; "
-                "until then, sign-in and token query arguments (OAuth codes, access tokens, "
-                "reset tokens) are logged in full, and text a SQL injection or XSS rule "
-                "matches in the body or in a redacted header can appear in the WAF log's "
-                "rule match details.",
+                "until then, text a SQL injection or XSS rule matches in the request body can "
+                "appear in the WAF log's rule match details"
+                + ("." if settings["mask_query_strings"] else
+                   ", and query strings are logged in full, sign-in codes and tokens included."),
                 resource=self,
             )
 
@@ -583,7 +633,7 @@ class EdgeWaf(pulumi.ComponentResource):
             f"{name}-logging",
             resource_arn=self.web_acl.arn,
             log_destination_configs=[self.log_group.arn],
-            redacted_fields=[{"single_header": {"name": h}} for h in SECRET_HEADERS],
+            redacted_fields=redacted_fields(settings),
             logging_filter=logging_filter(settings),
             opts=pulumi.ResourceOptions.merge(child, pulumi.ResourceOptions(depends_on=[self.log_group])),
         )

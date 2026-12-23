@@ -1,3 +1,4 @@
+import datetime
 import json
 
 import pulumi
@@ -24,6 +25,18 @@ class FakeConfig:
 
 def settings(**kwargs):
     return edge_waf.resolve_settings(kwargs, FakeConfig())
+
+
+def days_from_now(days):
+    return (edge_waf._today() + datetime.timedelta(days=days)).isoformat()
+
+
+def logs_queries():
+    return settings(waf_log_query_strings_until=days_from_now(30))
+
+
+def protected(config):
+    return {p["field"]["field_type"]: p["field"].get("field_keys") for p in config["data_protections"]}
 
 
 def rules_by_name(s):
@@ -62,6 +75,10 @@ def describe_resolve_settings():
         {"waf_attach": "alb", "waf_body_inspection_limit": "KB_64"},
         {"waf_allowlist_cidrs": ["10.0.0.0/8"]},
         {"waf_allowlist_cidrs": ["2001:db8::/48"]},
+        {"waf_log_query_strings_until": "true"},
+        {"waf_log_query_strings_until": ""},
+        {"waf_log_query_strings_until": "01/31/2027"},
+        {"waf_log_query_strings_until": days_from_now(91)},
     ])
     def it_rejects_invalid_settings_at_preview(bad):
         with pytest.raises(ValueError):
@@ -214,18 +231,47 @@ def describe_association_config():
             "request_bodies": [{"cloudfronts": [{"default_size_inspection_limit": "KB_64"}]}]}
 
 
+def describe_query_string_masking():
+    def it_masks_the_whole_query_string_by_default():
+        assert {"query_string": {}} in edge_waf.redacted_fields(settings())
+        assert "QUERY_STRING" in protected(edge_waf.data_protection_config(settings()))
+
+    @pytest.mark.parametrize("days, masked", [(-1, True), (0, False), (1, False), (90, False)])
+    def it_keeps_query_strings_only_through_the_end_date(days, masked):
+        s = settings(waf_log_query_strings_until=days_from_now(days))
+        assert s["mask_query_strings"] is masked
+        assert ({"query_string": {}} in edge_waf.redacted_fields(s)) is masked
+        assert ("QUERY_STRING" in protected(edge_waf.data_protection_config(s))) is masked
+
+    def it_reads_the_end_date_from_stack_config():
+        s = edge_waf.resolve_settings({}, FakeConfig({"waf_log_query_strings_until": days_from_now(5)}))
+        assert not s["mask_query_strings"]
+
+    def it_keeps_one_decision_when_the_end_date_passes_mid_deploy(monkeypatch):
+        s = settings(waf_log_query_strings_until=days_from_now(0))
+        tomorrow = edge_waf._today() + datetime.timedelta(days=1)
+        monkeypatch.setattr(edge_waf, "_today", lambda: tomorrow)
+        assert {"query_string": {}} not in edge_waf.redacted_fields(s)
+        assert "QUERY_STRING" not in protected(edge_waf.data_protection_config(s))
+
+    @pytest.mark.parametrize("make", [settings, logs_queries])
+    def it_redacts_the_secret_headers_either_way(make):
+        names = [f["single_header"]["name"] for f in edge_waf.redacted_fields(make()) if "single_header" in f]
+        assert sorted(names) == sorted(edge_waf.SECRET_HEADERS)
+
+
 def describe_data_protection_config():
-    def it_protects_the_body_and_every_redacted_header_in_match_details():
-        protections = edge_waf.data_protection_config()["data_protections"]
+    @pytest.mark.parametrize("make", [settings, logs_queries])
+    def it_protects_the_body_and_every_redacted_header_in_match_details(make):
+        protections = edge_waf.data_protection_config(make())["data_protections"]
         assert all(p["action"] == "SUBSTITUTION" for p in protections)
         assert not any(p.get("exclude_rule_match_details") for p in protections)
         fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
         assert "BODY" in fields
         assert set(fields["SINGLE_HEADER"]) == set(edge_waf.SECRET_HEADERS)
 
-    def it_protects_only_the_secret_query_arguments():
-        protections = edge_waf.data_protection_config()["data_protections"]
-        fields = {p["field"]["field_type"]: p["field"].get("field_keys") for p in protections}
+    def it_still_protects_the_secret_query_arguments_while_query_strings_are_logged():
+        fields = protected(edge_waf.data_protection_config(logs_queries()))
         assert set(fields) == {"BODY", "SINGLE_HEADER", "SINGLE_QUERY_ARGUMENT"}
         assert set(fields["SINGLE_QUERY_ARGUMENT"]) == set(edge_waf.SECRET_QUERY_ARGUMENTS)
         assert {"code", "state", "access_token", "id_token", "SAMLResponse",
@@ -238,7 +284,7 @@ def describe_data_protection_config():
         # UpdateWebACL failed with "Your Data Protection settings have reached the limit of 30
         # items" at 3 entries and 30 keys. Counting entries and keys together is the strictest
         # reading of that limit, and the budget stays below it.
-        protections = edge_waf.data_protection_config()["data_protections"]
+        protections = edge_waf.data_protection_config(logs_queries())["data_protections"]
         items = len(protections) + sum(len(p["field"].get("field_keys") or []) for p in protections)
         assert items <= edge_waf.DATA_PROTECTION_ITEM_BUDGET < 30
 
@@ -246,10 +292,10 @@ def describe_data_protection_config():
         monkeypatch.setattr(edge_waf, "SECRET_QUERY_ARGUMENTS",
                             [*edge_waf.SECRET_QUERY_ARGUMENTS, "one_more"])
         with pytest.raises(ValueError, match="keep it to 29 or fewer"):
-            edge_waf.data_protection_config()
+            edge_waf.data_protection_config(logs_queries())
 
     def it_stays_within_the_aws_key_limits():
-        for p in edge_waf.data_protection_config()["data_protections"]:
+        for p in edge_waf.data_protection_config(logs_queries())["data_protections"]:
             keys = p["field"].get("field_keys")
             if keys is not None:
                 assert 1 <= len(keys) <= 100
@@ -361,13 +407,13 @@ def describe_container_with_waf():
         @pulumi.runtime.test
         def it_keeps_matched_secrets_out_of_the_log(sut):
             def check(config):
-                assert as_plain(config) == edge_waf.data_protection_config()
+                assert as_plain(config) == edge_waf.data_protection_config(settings())
             return sut.edge_waf.web_acl.data_protection_config.apply(check)
 
         @pulumi.runtime.test
-        def it_redacts_the_same_headers_it_protects(sut):
+        def it_redacts_the_query_string_and_the_headers_it_protects(sut):
             def check(fields):
-                assert sorted(f["single_header"]["name"] for f in fields) == sorted(edge_waf.SECRET_HEADERS)
+                assert as_plain(fields) == edge_waf.redacted_fields(settings())
             return sut.edge_waf.logging.redacted_fields.apply(check)
 
         @pulumi.runtime.test
@@ -397,7 +443,7 @@ def describe_container_with_waf():
         @pulumi.runtime.test
         def it_keeps_matched_secrets_out_of_the_log(sut):
             def check(config):
-                assert as_plain(config) == edge_waf.data_protection_config()
+                assert as_plain(config) == edge_waf.data_protection_config(settings())
             return sut.edge_waf.web_acl.data_protection_config.apply(check)
 
         def it_warns_and_omits_data_protection_on_an_older_pulumi_aws(pulumi_set_mocks, component_kwargs, monkeypatch):
